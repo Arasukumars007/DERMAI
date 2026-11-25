@@ -1,0 +1,58 @@
+# Deny everything by default
+**
+
+# Backend application
+!backend/
+backend/**
+!backend/app/
+backend/app/**
+!backend/app/*.py
+!backend/requirements.docker.txt
+!backend/Dockerfile
+
+# Frontend application
+!frontend/
+frontend/**
+!frontend/src/
+!frontend/src/**
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/index.html
+!frontend/vite.config.js
+!frontend/Dockerfile
+!frontend/nginx.conf
+
+# Confidential files
+**/.env
+**/.env.*
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.sqlite-*
+**/*.sqlite3
+**/*.sqlite3-*
+**/*.pem
+**/*.key
+**/*.pth
+**/*.pt
+**/*.onnx
+
+# Patient data and backups
+**/uploads
+**/uploads/**
+**/backup
+**/backup/**
+**/*backup*
+**/*.bak
+
+# Generated files and dependencies
+**/node_modules
+**/dist
+**/__pycache__
+**/*.pyc
+**/.venv*
+**/.pytest_cache
+**/.git
+**/*.log
+
+docker_recovery/
