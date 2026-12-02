@@ -49,6 +49,8 @@ async function request(path, options = {}) {
   return data;
 }
 // ---- Role Path Helper -----------------------------------
+export const IS_DEMO_UI_ENABLED = import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEMO === 'true';
+
 export const ROLE_CONFIG = {
   patient: {
     id: 'patient',
@@ -60,8 +62,7 @@ export const ROLE_CONFIG = {
     description: 'Personal skin-image cases, direct upload, and preprocessing status',
     icon: 'User',
     badgeColor: '#0ea5e9',
-    demoEmail: 'patient@dermai.local',
-    demoPassword: 'Patient123!',
+    ...(IS_DEMO_UI_ENABLED ? { demoEmail: 'patient@dermai.local', demoPassword: 'Patient123!' } : {}),
   },
   clinician: {
     id: 'clinician',
@@ -73,8 +74,7 @@ export const ROLE_CONFIG = {
     description: 'Authorized patient cases, clinical review tools, and case notes',
     icon: 'Stethoscope',
     badgeColor: '#10b981',
-    demoEmail: 'clinician@dermai.local',
-    demoPassword: 'clinician123!',
+    ...(IS_DEMO_UI_ENABLED ? { demoEmail: 'clinician@dermai.local', demoPassword: 'clinician123!' } : {}),
   },
   researcher: {
     id: 'researcher',
@@ -86,8 +86,7 @@ export const ROLE_CONFIG = {
     description: 'Approved research datasets, anonymized case records, and export',
     icon: 'FlaskConical',
     badgeColor: '#8b5cf6',
-    demoEmail: 'researcher@dermai.local',
-    demoPassword: 'researcher123!',
+    ...(IS_DEMO_UI_ENABLED ? { demoEmail: 'researcher@dermai.local', demoPassword: 'researcher123!' } : {}),
   },
   ml_engineer: {
     id: 'ml_engineer',
@@ -99,8 +98,7 @@ export const ROLE_CONFIG = {
     description: 'Dataset management, model experiments, and model evaluation metrics',
     icon: 'Cpu',
     badgeColor: '#f59e0b',
-    demoEmail: 'ml@dermai.local',
-    demoPassword: 'MlEngineer123!',
+    ...(IS_DEMO_UI_ENABLED ? { demoEmail: 'ml@dermai.local', demoPassword: 'MlEngineer123!' } : {}),
   },
   admin: {
     id: 'admin',
@@ -112,8 +110,7 @@ export const ROLE_CONFIG = {
     description: 'User management, role assignment, access control, and audit logs',
     icon: 'Shield',
     badgeColor: '#ef4444',
-    demoEmail: 'admin@dermai.local',
-    demoPassword: 'Admin123!',
+    ...(IS_DEMO_UI_ENABLED ? { demoEmail: 'admin@dermai.local', demoPassword: 'Admin123!' } : {}),
   },
 };
 
@@ -193,6 +190,21 @@ export const casesApi = {
     if (!filename) return '';
     return `${API_BASE}/uploads/${filename}`;
   },
+
+  downloadReport: async (caseId, format = 'json') => {
+    const response = await fetch(
+      `${API_BASE}/cases/${caseId}/report?format=${encodeURIComponent(format)}`,
+      {
+        headers: {
+          Authorization: `Bearer ${getToken()}`,
+        },
+      }
+    );
+    if (!response.ok) {
+      throw new Error(`Report download failed (${response.status})`);
+    }
+    return response.blob();
+  },
 };
 
 // ---- AI Prediction API ----------------------------------
@@ -224,6 +236,19 @@ export const aiApi = {
 
   getPrediction: (caseId) =>
     request(`/cases/${caseId}/prediction`),
+
+  getPredictions: (caseId) =>
+    request(`/cases/${caseId}/predictions`),
+};
+
+// ---- In-App Notifications API ---------------------------
+export const notificationsApi = {
+  list: (unreadOnly = false) =>
+    request(`/notifications${unreadOnly ? '?unread_only=true' : ''}`),
+  markRead: (notifId) =>
+    request(`/notifications/${notifId}/read`, { method: 'PATCH' }),
+  markAllRead: () =>
+    request('/notifications/read-all', { method: 'PATCH' }),
 };
 
 // ---- Clinician API --------------------------------------
@@ -269,6 +294,7 @@ export const mlApi = {
   getPipelineStatus: () => request('/ml/pipeline/status'),
   getExperiments: () => request('/ml/experiments'),
   getMetrics: () => request('/ml/metrics'),
+  getArtifactUrl: (name) => `${API_BASE}/ml/artifacts/${encodeURIComponent(name)}`,
 };
 
 // ---- Administrator API ----------------------------------
@@ -315,6 +341,13 @@ export const adminApi = {
   getSystemHealth: () => request('/admin/system-health'),
 
   listAllCases: () => request('/admin/cases'),
+
+  assignCase: (caseId, clinicianId) =>
+    request(`/admin/cases/${caseId}/assign`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clinician_id: clinicianId }),
+    }),
 
   getStorage: () => request('/admin/storage'),
 };

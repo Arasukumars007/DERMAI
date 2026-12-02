@@ -93,6 +93,12 @@ class CaseCreate(BaseModel):
     patient_notes: str | None = None
 
 
+class CaseUpdate(BaseModel):
+    title: str | None = None
+    notes: str | None = None
+    patient_notes: str | None = None
+
+
 class CaseOut(BaseModel):
     id: int
     title: str
@@ -103,11 +109,18 @@ class CaseOut(BaseModel):
     raw_image_path: str | None = None
     preprocessed_path: str | None = None
     image_quality_status: str = "not_assessed"
+    image_quality_details: dict | None = None
+    localization_status: str | None = None
+    lesion_bbox: list[int] | None = None
+    mask_filename: str | None = None
+    overlay_filename: str | None = None
+    roi_filename: str | None = None
     status: str = "preprocessed"
     clinical_status: str = "pending_review"
     clinician_notes: str | None = None
     reviewed_at: datetime | None = None
     reviewed_by_id: int | None = None
+    assigned_clinician_id: int | None = None
     owner_id: int
     owner_name: str | None = None
     owner_email: str | None = None
@@ -118,6 +131,10 @@ class CaseOut(BaseModel):
 class ClinicalReviewUpdate(BaseModel):
     clinical_status: str
     clinician_notes: str = ""
+
+
+class CaseAssignmentUpdate(BaseModel):
+    clinician_id: int | None = None
 
 
 class UserRoleUpdate(BaseModel):
@@ -154,7 +171,6 @@ class AnonymizedCaseOut(BaseModel):
     image_quality_status: str
     clinical_status: str
     has_image: bool
-    raw_image_url: str | None = None
     preprocessed_image_url: str | None = None
     image_dimensions: str = "224x224 RGB"
     anonymized_notes: str | None = None
@@ -178,3 +194,14 @@ class AdminStats(BaseModel):
     active_users: int
     total_audit_logs: int
     uptime_status: str = "healthy"
+
+
+class NotificationOut(BaseModel):
+    id: int
+    case_id: int | None = None
+    event_type: str
+    title: str
+    message: str
+    is_read: bool
+    created_at: datetime
+    model_config = ConfigDict(from_attributes=True)

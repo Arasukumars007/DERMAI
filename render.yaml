@@ -1,0 +1,39 @@
+services:
+  - type: web
+    name: dermai-backend
+    runtime: docker
+    plan: free
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: SECRET_KEY
+        sync: false
+      - key: ACCESS_TOKEN_EXPIRE_MINUTES
+        value: "60"
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: DATABASE_URL
+        value: sqlite:////app/data/dermai.db
+      - key: UPLOAD_DIR
+        value: /app/backend/uploads
+      - key: MODEL_CHECKPOINT_PATH
+        value: /app/training/outputs/efficientnet_b0_best.pth
+      - key: MODEL_CHECKPOINT_URL
+        sync: false
+      - key: MODEL_CHECKPOINT_SHA256
+        value: 9259c28fab8195b6fcbe5b8186d295fc50adf3376f66945fe55d1f48b6eb9afe
+      - key: OMP_NUM_THREADS
+        value: "1"
+      - key: MKL_NUM_THREADS
+        value: "1"
+      - key: TORCH_NUM_THREADS
+        value: "1"
+      - key: MALLOC_ARENA_MAX
+        value: "2"

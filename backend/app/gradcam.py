@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from PIL import Image, ImageOps
 from torchvision.transforms.functional import to_pil_image
 
-from .ai_model import DEVICE, load_model, transform
+from .ai_model import DEVICE, MODEL_VERSION, load_model, transform
 
 
 def generate_gradcam(image_bytes: bytes):
@@ -85,13 +85,25 @@ def generate_gradcam(image_bytes: bytes):
             buffer.getvalue()
         ).decode("utf-8")
 
+        class_probs = {
+            classes[i]: round(float(probabilities[0, i].item()), 6)
+            for i in range(len(classes))
+        }
+        top_predictions = [
+            {"class": cls_name, "probability": prob}
+            for cls_name, prob in sorted(class_probs.items(), key=lambda kv: kv[1], reverse=True)[:3]
+        ]
+
         return {
             "predicted_class": classes[predicted_index],
             "confidence": round(
                 float(probabilities[0, predicted_index].item()), 6
             ),
+            "top_predictions": top_predictions,
             "gradcam_image": encoded_image,
             "model": "EfficientNet-B0",
+            "model_version": MODEL_VERSION,
+            "target_layer": "features[-1]",
         }
 
     finally:

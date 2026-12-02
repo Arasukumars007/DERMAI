@@ -1,3 +1,4 @@
+import SecureImage from '../components/SecureImage';
 import React, { useState, useEffect, useCallback } from 'react';
 import { useLocation } from 'react-router-dom';
 import {
@@ -760,7 +761,7 @@ export default function ClinicianDashboard() {
                     </div>
                     <div className="image-inspect-viewport">
                       {selectedCase.image_filename ? (
-                        <img
+                        <SecureImage
                           src={casesApi.getImageUrl(selectedCase.image_filename)}
                           alt="Original lesion"
                         />
@@ -777,7 +778,7 @@ export default function ClinicianDashboard() {
                     </div>
                     <div className="image-inspect-viewport">
                       {selectedCase.processed_filename ? (
-                        <img
+                        <SecureImage
                           src={casesApi.getImageUrl(selectedCase.processed_filename)}
                           alt="Preprocessed 224x224 RGB lesion"
                         />

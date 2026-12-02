@@ -30,6 +30,10 @@ export default function AdminDashboard() {
   const [roleModalUser, setRoleModalUser] = useState(null);
   const [selectedNewRole, setSelectedNewRole] = useState('patient');
   const [statusConfirmUser, setStatusConfirmUser] = useState(null);
+  const [assigningCaseId, setAssigningCaseId] = useState(null);
+  const [selectedClinicians, setSelectedClinicians] = useState({});
+  const [assignMessage, setAssignMessage] = useState('');
+  const [assignError, setAssignError] = useState('');
   const [actionLoading, setActionLoading] = useState(false);
   const [showCreateUser, setShowCreateUser] = useState(false);
   const [newUser, setNewUser] = useState({
@@ -159,6 +163,27 @@ export default function AdminDashboard() {
       setError(err.message || 'Failed to update user status.');
     } finally {
       setActionLoading(false);
+    }
+  };
+
+  const handleAssignCase = async (caseId, clinicianId) => {
+    setAssigningCaseId(caseId);
+    setAssignError('');
+    setAssignMessage('');
+    try {
+      const updated = await adminApi.assignCase(caseId, clinicianId);
+      setPlatformCases(prev => prev.map(c => (c.id === updated.id ? updated : c)));
+      setAssignMessage(
+        clinicianId
+          ? `Case #${caseId} assigned to clinician #${clinicianId}.`
+          : `Case #${caseId} unassigned.`
+      );
+      const newLogs = await adminApi.getAuditLogs({ limit: 50 });
+      setAuditLogs(newLogs);
+    } catch (err) {
+      setAssignError(err.message || 'Failed to update case assignment.');
+    } finally {
+      setAssigningCaseId(null);
     }
   };
 
@@ -538,7 +563,7 @@ export default function AdminDashboard() {
                 Platform Dermatology Cases ({platformCases.length} Total)
               </h3>
               <span style={{ fontSize: '0.78rem', color: 'var(--color-text-3)' }}>
-                System-wide case repository accessible only to authorized administrators
+                System-wide case repository &amp; clinician assignment control (administrators only)
               </span>
             </div>
 
@@ -546,6 +571,17 @@ export default function AdminDashboard() {
               <RefreshCw size={14} />
             </button>
           </div>
+
+          {assignMessage && (
+            <div style={{ margin: '0.75rem 1.25rem 0', padding: '0.6rem 0.9rem', background: '#ecfdf5', color: '#065f46', border: '1px solid #a7f3d0', borderRadius: '6px', fontSize: '0.85rem' }}>
+              {assignMessage}
+            </div>
+          )}
+          {assignError && (
+            <div style={{ margin: '0.75rem 1.25rem 0', padding: '0.6rem 0.9rem', background: '#fef2f2', color: '#991b1b', border: '1px solid #fecaca', borderRadius: '6px', fontSize: '0.85rem' }}>
+              {assignError}
+            </div>
+          )}
 
           <div style={{ overflowX: 'auto' }}>
             <table className="cases-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
@@ -557,47 +593,105 @@ export default function AdminDashboard() {
                   <th style={{ padding: '10px 14px' }}>Created</th>
                   <th style={{ padding: '10px 14px' }}>Image Pipeline</th>
                   <th style={{ padding: '10px 14px' }}>Clinical Status</th>
+                  <th style={{ padding: '10px 14px' }}>Assigned Clinician</th>
                 </tr>
               </thead>
               <tbody>
                 {platformCases.length === 0 ? (
                   <tr>
-                    <td colSpan="6" style={{ padding: '2rem', textAlign: 'center', color: 'var(--color-text-3)' }}>
+                    <td colSpan="7" style={{ padding: '2rem', textAlign: 'center', color: 'var(--color-text-3)' }}>
                       No platform cases found.
                     </td>
                   </tr>
                 ) : (
-                  platformCases.map((c) => (
-                    <tr key={c.id} style={{ borderBottom: '1px solid var(--color-border)' }}>
-                      <td style={{ padding: '12px 14px', fontWeight: 700, color: 'var(--color-text-3)' }}>
-                        #{c.id}
-                      </td>
-                      <td style={{ padding: '12px 14px' }}>
-                        <div style={{ fontWeight: 700, color: 'var(--color-text)' }}>{c.title}</div>
-                        {c.notes && <div style={{ fontSize: '0.8rem', color: 'var(--color-text-3)' }}>{c.notes}</div>}
-                      </td>
-                      <td style={{ padding: '12px 14px', fontSize: '0.85rem' }}>
-                        User #{c.owner_id}
-                      </td>
-                      <td style={{ padding: '12px 14px', fontSize: '0.82rem', color: 'var(--color-text-3)' }}>
-                        {new Date(c.created_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}
-                      </td>
-                      <td style={{ padding: '12px 14px' }}>
-                        {c.processed_filename ? (
-                          <span className="badge badge-green" style={{ fontSize: '0.75rem' }}>224×224 RGB PNG</span>
-                        ) : c.image_filename ? (
-                          <span className="badge badge-yellow" style={{ fontSize: '0.75rem' }}>Raw Upload</span>
-                        ) : (
-                          <span className="badge badge-gray" style={{ fontSize: '0.75rem' }}>No Image</span>
-                        )}
-                      </td>
-                      <td style={{ padding: '12px 14px' }}>
-                        <span className={`status-badge status-${c.clinical_status}`} style={{ fontSize: '0.75rem', padding: '2px 8px', borderRadius: '4px' }}>
-                          {c.clinical_status}
-                        </span>
-                      </td>
-                    </tr>
-                  ))
+                  platformCases.map((c) => {
+                    const activeClinicians = users.filter((u) => u.role === 'clinician' && u.is_active);
+                    const assignedUser = users.find((u) => u.id === c.assigned_clinician_id);
+                    const draftClinicianId =
+                      selectedClinicians[c.id] !== undefined
+                        ? selectedClinicians[c.id]
+                        : c.assigned_clinician_id
+                        ? String(c.assigned_clinician_id)
+                        : '';
+                    return (
+                      <tr key={c.id} style={{ borderBottom: '1px solid var(--color-border)' }}>
+                        <td style={{ padding: '12px 14px', fontWeight: 700, color: 'var(--color-text-3)' }}>
+                          #{c.id}
+                        </td>
+                        <td style={{ padding: '12px 14px' }}>
+                          <div style={{ fontWeight: 700, color: 'var(--color-text)' }}>{c.title}</div>
+                          {c.notes && <div style={{ fontSize: '0.8rem', color: 'var(--color-text-3)' }}>{c.notes}</div>}
+                        </td>
+                        <td style={{ padding: '12px 14px', fontSize: '0.85rem' }}>
+                          User #{c.owner_id}
+                        </td>
+                        <td style={{ padding: '12px 14px', fontSize: '0.82rem', color: 'var(--color-text-3)' }}>
+                          {new Date(c.created_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}
+                        </td>
+                        <td style={{ padding: '12px 14px' }}>
+                          {c.processed_filename ? (
+                            <span className="badge badge-green" style={{ fontSize: '0.75rem' }}>224×224 RGB PNG</span>
+                          ) : c.image_filename ? (
+                            <span className="badge badge-yellow" style={{ fontSize: '0.75rem' }}>Raw Upload</span>
+                          ) : (
+                            <span className="badge badge-gray" style={{ fontSize: '0.75rem' }}>No Image</span>
+                          )}
+                        </td>
+                        <td style={{ padding: '12px 14px' }}>
+                          <span className={`status-badge status-${c.clinical_status}`} style={{ fontSize: '0.75rem', padding: '2px 8px', borderRadius: '4px' }}>
+                            {c.clinical_status}
+                          </span>
+                        </td>
+                        <td style={{ padding: '12px 14px', minWidth: '250px' }}>
+                          <div style={{ fontSize: '0.78rem', color: 'var(--color-text-3)', marginBottom: '4px' }}>
+                            {assignedUser
+                              ? `Assigned: ${assignedUser.full_name} (#${assignedUser.id})`
+                              : c.assigned_clinician_id
+                              ? `Assigned: Clinician #${c.assigned_clinician_id}`
+                              : 'Unassigned'}
+                          </div>
+                          <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                            <select
+                              aria-label={`Select clinician for case ${c.id}`}
+                              value={draftClinicianId}
+                              onChange={(e) =>
+                                setSelectedClinicians((prev) => ({ ...prev, [c.id]: e.target.value }))
+                              }
+                              style={{ fontSize: '0.8rem', padding: '4px 6px', borderRadius: '4px', border: '1px solid var(--color-border)', background: 'var(--color-surface)', color: 'var(--color-text)' }}
+                            >
+                              <option value="">-- Select Clinician --</option>
+                              {activeClinicians.map((cl) => (
+                                <option key={cl.id} value={String(cl.id)}>
+                                  {cl.full_name} ({cl.email})
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              disabled={!draftClinicianId || assigningCaseId === c.id}
+                              onClick={() => handleAssignCase(c.id, Number(draftClinicianId))}
+                            >
+                              {c.assigned_clinician_id ? 'Reassign' : 'Assign'}
+                            </button>
+                            {c.assigned_clinician_id && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                disabled={assigningCaseId === c.id}
+                                onClick={() => {
+                                  setSelectedClinicians((prev) => ({ ...prev, [c.id]: '' }));
+                                  handleAssignCase(c.id, null);
+                                }}
+                              >
+                                Unassign
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>

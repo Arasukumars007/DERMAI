@@ -1,3 +1,4 @@
+import SecureImage from '../components/SecureImage';
 import React, { useState, useEffect, useCallback } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
@@ -355,19 +356,16 @@ export default function ResearcherDashboard() {
 
                     <td style={{ padding: '12px 14px', textAlign: 'right' }}>
                       {c.preprocessed_image_url ? (
-                        <a
-                          href={
-                             c.preprocessed_image_url?.startsWith('http')
-                               ? c.preprocessed_image_url
-                               : `${import.meta.env.VITE_API_URL || 'http://127.0.0.1:8001'}${c.preprocessed_image_url}`
-                           }
-                          target="_blank"
-                          rel="noreferrer"
-                          className="btn btn-secondary btn-sm"
-                          style={{ fontSize: '0.78rem' }}
-                        >
-                          <Eye size={13} /> View 224×224
-                        </a>
+                        <SecureImage
+    src={`${import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'}${c.preprocessed_image_url}`}
+    alt="Preprocessed research image"
+    style={{
+        width: '80px',
+        height: '80px',
+        objectFit: 'cover',
+        borderRadius: '6px'
+    }}
+/>
                       ) : (
                         <span style={{ fontSize: '0.78rem', color: 'var(--color-text-muted)' }}>Pending</span>
                       )}

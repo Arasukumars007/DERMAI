@@ -5,7 +5,20 @@ import bcrypt
 from dotenv import load_dotenv
 
 load_dotenv()
-SECRET_KEY = os.getenv("SECRET_KEY", "dev-only-change-me")
+APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
+SECRET_KEY = os.getenv("SECRET_KEY", "")
+
+if APP_ENV == "production":
+    if (
+        len(SECRET_KEY) < 64
+        or SECRET_KEY == "dev-only-change-me"
+        or len(set(SECRET_KEY)) < 16
+    ):
+        raise RuntimeError(
+            "Production requires a strong, unique SECRET_KEY."
+        )
+elif not SECRET_KEY:
+    SECRET_KEY = "dev-only-change-me"
 ALGORITHM = "HS256"
 EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60"))
 

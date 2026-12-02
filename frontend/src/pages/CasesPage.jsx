@@ -1,3 +1,4 @@
+import SecureImage from '../components/SecureImage';
 import React, { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import {
@@ -271,7 +272,7 @@ export default function CasesPage({ title = 'My Cases' }) {
                           onClick={() => setSelectedCase(c)}
                         >
                           {thumbUrl ? (
-                            <img
+                            <SecureImage
                               src={thumbUrl}
                               alt={c.title}
                               style={{ width: '100%', height: '100%', objectFit: 'cover' }}
@@ -350,7 +351,7 @@ export default function CasesPage({ title = 'My Cases' }) {
                   position: 'relative'
                 }}>
                   {thumbUrl ? (
-                    <img
+                    <SecureImage
                       src={thumbUrl}
                       alt={c.title}
                       style={{ width: '100%', height: '100%', objectFit: 'contain' }}

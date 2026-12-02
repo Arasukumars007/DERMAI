@@ -1,3 +1,4 @@
+import SecureImage from '../components/SecureImage';
 import React, { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import {
@@ -34,6 +35,8 @@ export default function HistoryPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
   const [selectedCase, setSelectedCase] = useState(null);
 
   const loadHistory = useCallback(async (isActive = () => true) => {
@@ -95,6 +98,9 @@ export default function HistoryPage() {
   };
 
   const filtered = cases.filter(c => {
+    const createdStr = c.created_at ? String(c.created_at).slice(0, 10) : '';
+    if (fromDate && createdStr && createdStr < fromDate) return false;
+    if (toDate && createdStr && createdStr > toDate) return false;
     if (!search.trim()) return true;
     const q = search.trim().toLowerCase();
     const prediction = predictions[c.id];
@@ -125,8 +131,8 @@ export default function HistoryPage() {
           </button>
         </div>
 
-        <div style={{ marginBottom: 'var(--space-6)' }}>
-          <div className="search-box">
+        <div style={{ marginBottom: 'var(--space-6)', display: 'flex', gap: 'var(--space-3)', flexWrap: 'wrap', alignItems: 'center' }}>
+          <div className="search-box" style={{ flex: '1 1 280px', marginBottom: 0 }}>
             <Search size={16} />
             <input
               type="search"
@@ -136,6 +142,19 @@ export default function HistoryPage() {
               aria-label="Search analysis history"
             />
           </div>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', color: 'var(--color-text-3)' }}>
+            <span>From:</span>
+            <input type="date" value={fromDate} onChange={e => setFromDate(e.target.value)} style={{ padding: '6px 8px', borderRadius: 6, border: '1px solid var(--color-border)' }} />
+          </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.8rem', color: 'var(--color-text-3)' }}>
+            <span>To:</span>
+            <input type="date" value={toDate} onChange={e => setToDate(e.target.value)} style={{ padding: '6px 8px', borderRadius: 6, border: '1px solid var(--color-border)' }} />
+          </label>
+          {(fromDate || toDate) && (
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setFromDate(''); setToDate(''); }}>
+              Clear Dates
+            </button>
+          )}
         </div>
 
         {loading ? (
@@ -178,7 +197,7 @@ export default function HistoryPage() {
                     style={{ width: 64, height: 64, borderRadius: 'var(--radius)', overflow: 'hidden', background: '#09261d', border: '1px solid var(--color-border)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, cursor: 'pointer', padding: 0 }}
                   >
                     {thumbUrl ? (
-                      <img src={thumbUrl} alt={`Image for ${c.title || `case ${c.id}`}`} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                      <SecureImage src={thumbUrl} alt={`Image for ${c.title || `case ${c.id}`}`} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                     ) : <Scan size={20} color="#34d399" />}
                   </button>
 

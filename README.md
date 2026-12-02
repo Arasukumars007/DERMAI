@@ -1,49 +1,32 @@
-# DermAI — Multi-Role Skin Image Analysis Using Deep Learning
+# DermAI — Skin Disease Detector from Mobile Images Using Deep Learning
 
-> **Medical Safety Disclaimer:** DermAI is a **research and educational prototype**. It does not diagnose, treat, or provide medical advice for any skin condition. No trained AI prediction model is currently active — images are preprocessed only to 224×224 RGB tensors. Always consult a qualified dermatologist or healthcare professional for any skin concern.
+> **Medical Safety Disclaimer:** DermAI is a **research, screening, and clinical decision-support prototype**. It is **not** an autonomous medical diagnosis system and does not replace qualified dermatological evaluation. Always consult a licensed healthcare professional for any skin concern.
 
 ---
 
 ## Overview
 
-DermAI is a full-stack dermatology research platform with **multi-role login flows and role-specific dashboards** supporting five distinct user roles:
+DermAI is a containerized full-stack dermatology research and clinical decision-support platform featuring **5 role-based portals**, **PAD-UFES-20 dataset tooling**, **multi-metric Image Quality Assessment (IQA)**, **224×224 image preprocessing**, **experimental computer-vision lesion localization**, an active **EfficientNet-B0** 6-class skin lesion classifier (`ACK`, `BCC`, `MEL`, `NEV`, `SCC`, `SEK`) benchmarked against **MobileNet-V3-Large**, **Swin-T Vision Transformer**, and a **Validation-Weighted Soft-Voting Ensemble**, **Grad-CAM** visual explainability, **protected PDF/CSV/JSON case reports**, **multi-run prediction comparison**, **in-app notifications**, and **health/latency telemetry**.
 
-1. **Patient / General User (`patient`)**: Personal case management, high-resolution photo upload, automated 224×224 RGB preprocessing inspection, and private archive.
-2. **Dermatologist / Clinician (`clinician`)**: Authorized patient case queue, dual-image comparative inspector (original vs. 224×224 tensor), clinical assessment notes, and review status triage.
-3. **Medical Researcher (`researcher`)**: Approved dataset catalog, HIPAA Safe Harbor de-identified records (zero PII), cohort analytics, and authorized dataset export.
-4. **Data Scientist / ML Engineer (`ml_engineer`)**: Image preprocessing pipeline telemetry (224×224 RGB, Lanczos, [0, 1] normalization), deep learning experiment tracking (MobileNetV3, EfficientNet, ResNet), and evaluation metrics architecture.
-5. **Administrator (`admin`)**: User identity management, role assignment, account activation/deactivation controls, upload storage monitoring, and immutable security audit logs.
-
----
-
-## Five Dedicated Role Portals & Dashboards
-
-| Role | Role Portal Login | Dedicated Dashboard | Workspace Navigation Routes | Primary Responsibilities |
-|---|---|---|---|---|
-| **Patient** | `/login/patient` | `/patient/dashboard` | `/patient/dashboard`<br/>`/patient/cases`<br/>`/patient/new-analysis`<br/>`/ patient/history`<br/>`/patient/profile`<br/>`/patient/settings` | Personal skin-image cases, direct photo upload, preprocessing status |
-| **Clinician** | `/login/clinician` | `/clinician/dashboard` | `/clinician/dashboard`<br/>`/clinician/cases`<br/>`/clinician/review-queue`<br/>`/clinician/history`<br/>`/clinician/profile`<br/>`/clinician/settings` | Authorized patient cases, clinical review tools, diagnostic notes |
-| **Researcher** | `/login/researcher` | `/researcher/dashboard` | `/researcher/dashboard`<br/>`/researcher/datasets`<br/>`/researcher/cases`<br/>`/researcher/exports`<br/>`/researcher/profile`<br/>`/researcher/settings` | Approved research datasets, de-identified case records, JSON export |
-| **ML Engineer** | `/login/ml-engineer` | `/ml-engineer/dashboard` | `/ml-engineer/dashboard`<br/>`/ml-engineer/pipeline`<br/>`/ml-engineer/datasets`<br/>`/ml-engineer/experiments`<br/>`/ml-engineer/evaluation`<br/>`/ml-engineer/profile`<br/>`/ml-engineer/settings` | Preprocessing telemetry, experiment registry, model metrics roadmap |
-| **Administrator** | `/login/admin` | `/admin/dashboard` | `/admin/dashboard`<br/>`/admin/users`<br/>`/admin/cases`<br/>`/admin/audit-logs`<br/>`/admin/storage`<br/>`/admin/profile`<br/>`/admin/settings` | User access control, role assignment, storage monitoring, audit logs |
-
-Universal Role Selection Portal: **`/login`**
-404 Fallback: Dedicated **`NotFoundPage`** component with role-aware redirection.
+### Target Skin Conditions (PAD-UFES-20)
+- **ACK** — Actinic Keratosis (`730` images)
+- **BCC** — Basal Cell Carcinoma (`845` images)
+- **MEL** — Melanoma (`52` images)
+- **NEV** — Nevus (`244` images)
+- **SCC** — Squamous Cell Carcinoma (`192` images)
+- **SEK** — Seborrheic Keratosis (`235` images)
 
 ---
 
-## Pre-Seeded Demo Test Accounts
+## Five Role Portals
 
-The platform automatically runs migrations and seeds five default demo accounts on startup:
-
-| Role | Email | Password | Sample Jurisdiction / Notes |
+| Role | Portal Login | Dashboard | Primary Capabilities |
 |---|---|---|---|
-| **Patient** | `patient@dermai.local` | `Patient123!` | Sarah Jenkins (Fitzpatrick Type II) |
-| **Clinician** | `clinician@dermai.local` | `Clinician123!` | Dr. Elena Rostova, MD (Dermatologist) |
-| **Researcher** | `researcher@dermai.local` | `Researcher123!` | Prof. Marcus Vance, PhD (IRB Lead) |
-| **ML Engineer** | `ml@dermai.local` | `MlEngineer123!` | Alex Chen (Lead ML Engineer) |
-| **Administrator** | `admin@dermai.local` | `Admin123!` | System Administrator (Governance) |
-
-*Tip: Each login portal includes an **Autofill Demo Credentials** button for instant testing.*
+| **Patient** (`patient`) | `/login/patient` | `/patient/dashboard` | Case CRUD (`POST/GET/PATCH/DELETE`), image upload & IQA, 224×224 preprocessing, AI prediction & Grad-CAM, multi-run history + date filtering, PDF/CSV/JSON case reports, notifications |
+| **Clinician** (`clinician`) | `/login/clinician` | `/clinician/dashboard` | Assigned-case queue inspection, dual-image & IQA viewer, Grad-CAM inspection, clinical review notes & status, patient notifications, case reports |
+| **Researcher** (`researcher`) | `/login/researcher` | `/researcher/dashboard` | De-identified case records (`ANON-CASE-XXXXX`), PAD-UFES-20 explorer, audited JSON/CSV export |
+| **ML Engineer** (`ml_engineer`) | `/login/ml-engineer` | `/ml-engineer/dashboard` | Preprocessing telemetry, multi-architecture experiment registry (EfficientNet-B0, MobileNet-V3, Swin-T, Soft Ensemble, ResNet-50 Deferred), evaluation charts |
+| **Administrator** (`admin`) | `/login/admin` | `/admin/dashboard` | User & role governance, case-clinician assignment, storage & runtime latency telemetry (`/admin/system-health`), audit logs |
 
 ---
 
@@ -51,129 +34,90 @@ The platform automatically runs migrations and seeds five default demo accounts 
 
 | Layer | Technology |
 |---|---|
-| **Frontend** | React 18, Vite, React Router v7, Lucide Icons |
-| **Styling** | Vanilla CSS Design System (Navy Blue, White, Teal) |
+| **Frontend** | React 18, Vite, React Router v7, Lucide Icons, jsPDF, ExcelJS |
 | **Backend** | Python 3.11+, FastAPI, Uvicorn, SQLAlchemy ORM |
-| **Security** | JWT (python-jose), bcrypt (cost 12), RBAC dependencies |
-| **Database** | SQLite with automated migrations (`dermai.db`) |
-| **Image Pipeline** | Pillow (EXIF transpose, Lanczos 224×224 RGB padding) |
+| **Database** | SQLite (`dermai.db`; PostgreSQL migration notes in `docs/DATABASE_SCHEMA.md`) |
+| **Security** | JWT (`HS256`, `python-jose`), `bcrypt` (cost 12), role-based access control (RBAC) |
+| **AI & Explainability** | PyTorch, `torchvision` EfficientNet-B0 (`training/outputs/efficientnet_b0_best.pth`), Grad-CAM |
+| **Containers** | Docker & Docker Compose (`docker-compose.yml`) |
 
 ---
 
-## Quick Start Guide
+## Quick Start (Docker & Local)
 
-### 1. Backend Setup
+### Docker Environment (Recommended)
+- **Frontend:** `http://localhost:8080`
+- **Backend API:** `http://127.0.0.1:8000`
+- **Swagger Docs:** `http://127.0.0.1:8000/docs`
+- **Health Check:** `http://127.0.0.1:8000/health`
 
-```bash
-cd backend
+### Local Development
+1. **Backend:**
+   ```bash
+   cd backend
+   python -m venv .venv
+   .\.venv\Scripts\activate
+   pip install -r requirements.txt
+   uvicorn app.main:app --reload
+   ```
+2. **Frontend:**
+   ```bash
+   cd frontend
+   npm install
+   npm run dev
+   ```
 
-# Create virtual environment (if not already created)
-python -m venv .venv
-
-# Activate virtual environment
-# Windows:
-.\.venv\Scripts\activate
-# macOS/Linux:
-# source .venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Start FastAPI backend
-uvicorn app.main:app --reload
-```
-
-- API Base: **http://127.0.0.1:8000**
-- Swagger Documentation: **http://127.0.0.1:8000/docs**
-
-### 2. Frontend Setup
-
-```bash
-cd frontend
-
-# Install node dependencies
-npm install
-
-# Start Vite development server
-npm run dev
-```
-
-- Application URL: **http://localhost:5173**
-- Role Selection Portal: **http://localhost:5173/login**
+### Pre-Seeded Development Demo Accounts
+*(Seeded only when `APP_ENV=development`)*
+- Patient: `patient@dermai.local` / `Patient123!`
+- Clinician: `clinician@dermai.local` / `Clinician123!`
+- Researcher: `researcher@dermai.local` / `Researcher123!`
+- ML Engineer: `ml@dermai.local` / `MlEngineer123!`
+- Administrator: `admin@dermai.local` / `Admin123!`
 
 ---
 
-## Security & Access Control Architecture
+## Dataset & Reproducibility
 
-1. **Server-Verified Roles**: The selected login page does **not** grant or determine the user's role. Roles are verified from trusted database records and embedded into signed JWT tokens.
-2. **Strict Route Protection**: Non-permitted roles attempting to access protected endpoints receive HTTP 403 Forbidden.
-3. **Patient Case Ownership**: Patients can strictly view, upload to, or delete only their own cases (`owner_id` check). Snooping on other patients' cases returns HTTP 403.
-4. **Public Admin Registration Prevention**: Public registration endpoint strictly forbids assigning the `admin` role. Administrator accounts must be created by an existing administrator.
-5. **Account Deactivation**: Administrators can toggle account status. Deactivated users are blocked with HTTP 403.
-6. **De-Identification Protocol**: The `/researcher/cases` endpoint completely strips patient names, emails, and phone numbers, returning de-identified `ANON-CASE-XXXXX` records.
-7. **Permanent Audit Trail**: All authentication events, clinical reviews, role assignments, and data exports are recorded in the `audit_logs` table.
-
----
-
-## API Endpoints Reference
-
-### Authentication & General
-- `GET /health`: Health status & service check
-- `POST /auth/register`: Public registration (defaults to `patient`; `admin` forbidden)
-- `POST /auth/login`: Authenticate and issue JWT token with verified role
-- `POST /auth/token`: OAuth2 password bearer token handler
-- `GET /auth/me`: Authenticated user profile and verified role
-- `POST /auth/quick-login`: 1-click test login for development
-- `POST /auth/reset-password`: Functional password reset
-
-### Patient Cases (`patient` role)
-- `POST /cases`: Create a new personal skin case
-- `GET /cases`: List current user's personal cases
-- `GET /cases/{id}`: Retrieve single case (owner check enforced)
-- `DELETE /cases/{id}`: Delete personal case & associated image assets
-- `POST /cases/{id}/image`: Upload & preprocess mobile skin photograph
-
-### Clinician Workspace (`clinician`, `admin`)
-- `GET /clinician/cases`: List authorized patient cases with clinical triage status
-- `GET /clinician/cases/{id}`: Retrieve case details for clinical review
-- `PATCH /clinician/cases/{id}/review`: Submit clinical notes and update triage status
-
-### Medical Researcher Workspace (`researcher`, `admin`)
-- `GET /researcher/datasets`: List approved cohorts & IRB metadata
-- `GET /researcher/cases`: Anonymized case records (zero PII)
-- `POST /researcher/export`: Export de-identified dataset as JSON (audited)
-
-### ML Engineer Workspace (`ml_engineer`, `admin`)
-- `GET /ml/pipeline/status`: Real preprocessing telemetry (224×224 RGB, Lanczos, [0, 1])
-- `GET /ml/experiments`: Model experiment registry & candidate backbones
-- `GET /ml/metrics`: Evaluation metrics architecture with medical safety notice
-
-### Administrator Workspace (`admin` only)
-- `GET /admin/stats`: User counts, role distribution, case stats, system health
-- `GET /admin/users`: Search and filter all registered platform users
-- `PATCH /admin/users/{id}/role`: Reassign user role
-- `PATCH /admin/users/{id}/status`: Activate or deactivate user accounts
-- `GET /admin/audit-logs`: Search and inspect security audit logs
-- `GET /admin/system-health`: Server telemetry and upload directory storage metrics
-
----
-
-## Automated Verification Tests
-
-Run the dedicated RBAC and Medical Safety test suite (12/12 passing):
-
+Original PAD-UFES-20 images and patient-level metadata are **not** included in Git. Place the dataset locally and run:
 ```bash
-cd backend
-.\.venv\Scripts\python.exe test_rbac_authorization.py
-```
-
-Run the full end-to-end integration suite:
-
-```bash
-# In the project root (with backend & frontend running):
-backend\.venv\Scripts\python.exe automated_test_suite.py
+python analysis/eda.py --csv "<path>/metadata.csv" --images "<path>/images/extracted" --out analysis/output
+python training/check_patient_overlap.py --image-dir "<path>/images/extracted" --out analysis/output/split_verification_report.json
 ```
 
 ---
 
-*DermAI — Medical Research Prototype. Standardized image preprocessing pipeline verified. Not for clinical diagnosis.*
+## Security & Limitations
+
+- Public registration (`/auth/register`) forbids `admin` role creation.
+- `/auth/quick-login` and `/auth/reset-password` are disabled (`403`).
+- `/auth/google` requires `GOOGLE_CLIENT_ID` (mock tokens rejected with `403`).
+- Clinicians can only access, review, and retrieve images/predictions for cases explicitly assigned to them by an administrator (`PATCH /admin/cases/{case_id}/assign`); unassigned cases are inaccessible.
+- Uploaded images are served only via authenticated `GET /uploads/{filename}` with role/ownership/assignment checks.
+- **Limitations:** SQLite is used in this prototype (not PostgreSQL); audit logs are database records (not cryptographically immutable); DermAI is not HIPAA-certified or clinically validated for diagnosis.
+
+---
+
+### Model Checkpoints (GitHub Clone Setup)
+Large `.pth` weight files are excluded from GitHub (`.gitignore`). On a fresh clone, place or train the active baseline checkpoint at `training/outputs/efficientnet_b0_best.pth` (or run `python training/train.py` after setting up PAD-UFES-20) so `/predict` and `/ai/gradcam` load `EfficientNet-B0`.
+
+---
+
+## Documentation Index
+- [System Architecture](docs/SYSTEM_ARCHITECTURE.md)
+- [Database Schema](docs/DATABASE_SCHEMA.md)
+- [Dataset Documentation](docs/DATASET_DOCUMENTATION.md)
+- [API Documentation](docs/API_DOCUMENTATION.md)
+- [Installation & User Guide](docs/INSTALLATION_AND_USER_GUIDE.md)
+- [Deployment Guide](docs/DEPLOYMENT_GUIDE.md)
+- [UI Wireframes](docs/UI_WIREFRAMES.md)
+- [Milestone 1–4 Completion Checklist](docs/FINAL_REQUIREMENTS_CHECKLIST.md)
+- [Milestone 1 Report](docs/MILESTONE1_REPORT.md) | [Verification](docs/MILESTONE1_VERIFICATION.md) | [Test Results](docs/MILESTONE1_TEST_RESULTS.md)
+- [Milestone 2 Overview](README_Milestone2.md) | [Report](docs/MILESTONE2_REPORT.md) | [Verification](docs/MILESTONE2_VERIFICATION.md) | [Test Results](docs/MILESTONE2_TEST_RESULTS.md)
+- [Milestone 3 Evaluation Report](README_M3.md) | [Milestone 3 Completion](docs/MILESTONE3_REPORT.md)
+- [Milestone 4 Completion Report](docs/MILESTONE4_REPORT.md)
+- [Final Test Results](docs/FINAL_TEST_RESULTS.md)
+- [Model Comparison](docs/MODEL_COMPARISON.md) | [Model Training](docs/MODEL_TRAINING.md)
+- [Image Quality Assessment](docs/IMAGE_QUALITY_ASSESSMENT.md) | [Experimental Lesion Detection](docs/LESION_DETECTION.md)
+- [5-Minute Demo & Presentation Script](docs/DEMO_SCRIPT.md)
+- [GitHub Submission Guide](docs/GITHUB_SUBMISSION_GUIDE.md)

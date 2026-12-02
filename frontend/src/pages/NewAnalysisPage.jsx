@@ -1,8 +1,9 @@
+import SecureImage from '../components/SecureImage';
 import React, { useState, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Upload, X, CheckCircle2, AlertCircle,
-  Scan, ArrowRight, RefreshCw, Eye, ShieldCheck, AlertTriangle
+  Scan, ArrowRight, RefreshCw, Eye, ShieldCheck, AlertTriangle, Crosshair
 } from 'lucide-react';
 import { casesApi, aiApi } from '../api';
 import DashboardLayout from './DashboardLayout';
@@ -193,6 +194,12 @@ export default function NewAnalysisPage() {
   if (step === 'done' && createdCase) {
     const rawUrl = createdCase.image_filename ? casesApi.getImageUrl(createdCase.image_filename) : null;
     const prepUrl = createdCase.processed_filename ? casesApi.getImageUrl(createdCase.processed_filename) : null;
+    const overlayUrl = createdCase.overlay_filename ? casesApi.getImageUrl(createdCase.overlay_filename) : null;
+    const maskUrl = createdCase.mask_filename ? casesApi.getImageUrl(createdCase.mask_filename) : null;
+    const roiUrl = createdCase.roi_filename ? casesApi.getImageUrl(createdCase.roi_filename) : null;
+    const iqa = typeof createdCase.image_quality_details === 'string'
+      ? (() => { try { return JSON.parse(createdCase.image_quality_details); } catch (e) { return null; } })()
+      : createdCase.image_quality_details;
 
     return (
       <DashboardLayout title="New Analysis — AI Analysis Completed">
@@ -366,7 +373,7 @@ export default function NewAnalysisPage() {
               <strong>1. Original Mobile Upload</strong>
               <div style={{ height: 240, marginTop: 12 }}>
                 {rawUrl && (
-                  <img
+                  <SecureImage
                     src={rawUrl}
                     alt="Original upload"
                     style={{ width: '100%', height: '100%', objectFit: 'contain' }}
@@ -380,7 +387,7 @@ export default function NewAnalysisPage() {
               <strong>2. 224×224 Preprocessed Canvas</strong>
               <div style={{ height: 240, marginTop: 12 }}>
                 {prepUrl && (
-                  <img
+                  <SecureImage
                     src={prepUrl}
                     alt="Preprocessed image"
                     style={{ width: '100%', height: '100%', objectFit: 'contain' }}
@@ -388,6 +395,248 @@ export default function NewAnalysisPage() {
                 )}
               </div>
               <small>EXIF corrected • RGB • 224×224</small>
+            </div>
+          </div>
+
+          {/* 3. Image Quality Assessment (IQA) */}
+          {iqa && (
+            <div
+              className="card"
+              style={{
+                padding: 'var(--space-5)',
+                marginBottom: 'var(--space-6)',
+                border: '1px solid var(--color-border)',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  marginBottom: 'var(--space-3)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
+                  <ShieldCheck size={20} style={{ color: 'var(--color-primary)' }} />
+                  <h3 style={{ margin: 0, fontSize: 'var(--font-size-lg)' }}>
+                    Image Quality Assessment (IQA)
+                  </h3>
+                </div>
+                <span
+                  className={`badge ${
+                    iqa.overall_quality === 'good'
+                      ? 'badge-green'
+                      : iqa.overall_quality === 'acceptable'
+                      ? 'badge-yellow'
+                      : 'badge-red'
+                  }`}
+                  style={{ textTransform: 'capitalize', fontWeight: 700, fontSize: '0.8rem' }}
+                >
+                  Quality: {iqa.overall_quality}
+                </span>
+              </div>
+
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
+                  gap: 'var(--space-3)',
+                  marginTop: 'var(--space-3)',
+                }}
+              >
+                <div style={{ background: 'var(--color-surface-subtle)', padding: '10px', borderRadius: 'var(--radius-sm)' }}>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--color-text-3)' }}>Sharpness (Blur Score):</div>
+                  <div style={{ fontWeight: 700, fontSize: '1rem', marginTop: 3 }}>
+                    {iqa.blur_score?.toFixed(1) ?? 'N/A'}
+                  </div>
+                  <div style={{ fontSize: '0.7rem', color: 'var(--color-text-3)' }}>Laplacian Variance (τ=100)</div>
+                </div>
+
+                <div style={{ background: 'var(--color-surface-subtle)', padding: '10px', borderRadius: 'var(--radius-sm)' }}>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--color-text-3)' }}>Luminance (Exposure):</div>
+                  <div style={{ fontWeight: 700, fontSize: '1rem', marginTop: 3, textTransform: 'capitalize' }}>
+                    {iqa.brightness_score?.toFixed(1) ?? 'N/A'} ({iqa.exposure_assessment || 'normal'})
+                  </div>
+                  <div style={{ fontSize: '0.7rem', color: 'var(--color-text-3)' }}>Mean Grayscale Value (40–220)</div>
+                </div>
+
+                <div style={{ background: 'var(--color-surface-subtle)', padding: '10px', borderRadius: 'var(--radius-sm)' }}>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--color-text-3)' }}>Contrast:</div>
+                  <div style={{ fontWeight: 700, fontSize: '1rem', marginTop: 3 }}>
+                    {iqa.contrast_score?.toFixed(1) ?? 'N/A'}
+                  </div>
+                  <div style={{ fontSize: '0.7rem', color: 'var(--color-text-3)' }}>Pixel Intensity Std Dev (τ=25)</div>
+                </div>
+
+                <div style={{ background: 'var(--color-surface-subtle)', padding: '10px', borderRadius: 'var(--radius-sm)' }}>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--color-text-3)' }}>Raw Resolution:</div>
+                  <div style={{ fontWeight: 700, fontSize: '1rem', marginTop: 3 }}>
+                    {iqa.resolution?.width} × {iqa.resolution?.height}
+                  </div>
+                  <div style={{ fontSize: '0.7rem', color: 'var(--color-text-3)' }}>Format: {iqa.format}</div>
+                </div>
+              </div>
+
+              {iqa.quality_warnings && iqa.quality_warnings.length > 0 && (
+                <div style={{ marginTop: 'var(--space-3)' }}>
+                  {iqa.quality_warnings.map((w, idx) => (
+                    <div key={idx} style={{ fontSize: '0.78rem', color: '#f59e0b', display: 'flex', alignItems: 'center', gap: 6, marginTop: 4 }}>
+                      <AlertTriangle size={14} /> {w}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {iqa.recapture_recommendation && (
+                <div
+                  style={{
+                    marginTop: 'var(--space-4)',
+                    padding: '10px 14px',
+                    borderRadius: 'var(--radius-sm)',
+                    background: 'rgba(245, 158, 11, 0.1)',
+                    border: '1px solid rgba(245, 158, 11, 0.3)',
+                    fontSize: '0.8rem',
+                    color: '#d97706',
+                  }}
+                >
+                  <strong>Recapture Recommendation:</strong> {iqa.recapture_recommendation}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 4. Experimental Lesion Localization */}
+          <div
+            className="card"
+            style={{
+              padding: 'var(--space-5)',
+              marginBottom: 'var(--space-6)',
+              border: '1px solid var(--color-border)',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                marginBottom: 'var(--space-3)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
+                <Crosshair size={20} style={{ color: '#0284c7' }} />
+                <h3 style={{ margin: 0, fontSize: 'var(--font-size-lg)' }}>
+                  Experimental Lesion Localization
+                </h3>
+              </div>
+              <span
+                className={`badge ${
+                  createdCase.localization_status === 'success' ? 'badge-green' : 'badge-yellow'
+                }`}
+                style={{ textTransform: 'capitalize', fontWeight: 700 }}
+              >
+                Status: {createdCase.localization_status || 'not_attempted'}
+              </span>
+            </div>
+
+            <p style={{ color: 'var(--color-text-3)', fontSize: '0.85rem', marginBottom: 16 }}>
+              Automated computer-vision localization isolating the salient lesion region using adaptive Otsu thresholding, morphological refinement, and border artifact filtering.
+            </p>
+
+            {createdCase.localization_status === 'success' && overlayUrl ? (
+              <div>
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+                    gap: 16,
+                  }}
+                >
+                  <div style={{ textAlign: 'center' }}>
+                    <div style={{ fontSize: '0.8rem', fontWeight: 700, marginBottom: 8, color: '#0284c7' }}>
+                      Candidate Bounding Box Overlay
+                    </div>
+                    <div style={{ height: 220, background: '#09261d', borderRadius: 8, overflow: 'hidden' }}>
+                      <SecureImage
+                        src={overlayUrl}
+                        alt="Lesion Bounding Box Overlay"
+                        style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                      />
+                    </div>
+                  </div>
+
+                  {maskUrl && (
+                    <div style={{ textAlign: 'center' }}>
+                      <div style={{ fontSize: '0.8rem', fontWeight: 700, marginBottom: 8, color: '#10b981' }}>
+                        Binary Lesion Mask
+                      </div>
+                      <div style={{ height: 220, background: '#09261d', borderRadius: 8, overflow: 'hidden' }}>
+                        <SecureImage
+                          src={maskUrl}
+                          alt="Binary Lesion Mask"
+                          style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {roiUrl && (
+                    <div style={{ textAlign: 'center' }}>
+                      <div style={{ fontSize: '0.8rem', fontWeight: 700, marginBottom: 8, color: '#06b6d4' }}>
+                        Extracted Lesion ROI
+                      </div>
+                      <div style={{ height: 220, background: '#09261d', borderRadius: 8, overflow: 'hidden' }}>
+                        <SecureImage
+                          src={roiUrl}
+                          alt="Cropped Lesion ROI"
+                          style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div
+                  style={{
+                    marginTop: 16,
+                    padding: '8px 12px',
+                    borderRadius: 'var(--radius-sm)',
+                    background: 'var(--color-surface-subtle)',
+                    fontSize: '0.78rem',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                  }}
+                >
+                  <div>
+                    <strong>Bounding Box:</strong>{' '}
+                    {Array.isArray(createdCase.lesion_bbox)
+                      ? `[${createdCase.lesion_bbox.join(', ')}]`
+                      : 'Detected'}
+                  </div>
+                  <div>
+                    <strong>Method:</strong> Otsu-Morphological Saliency (Experimental CV)
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="alert alert-warning">
+                <AlertTriangle size={18} />
+                <span>
+                  Lesion localization could not reliably isolate an interior lesion candidate in this image.
+                </span>
+              </div>
+            )}
+
+            <div
+              style={{
+                marginTop: 12,
+                fontSize: '0.72rem',
+                color: 'var(--color-text-3)',
+                fontStyle: 'italic',
+              }}
+            >
+              Note: PAD-UFES-20 does not contain ground-truth segmentation masks or bounding-box annotations. This output is an experimental heuristic visualization for research decision support and is not clinically certified.
             </div>
           </div>
 
