@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import threading
 import time
+import urllib.error
 from urllib.parse import urlparse
 import urllib.request
 
@@ -21,9 +22,28 @@ if os.getenv("TORCH_NUM_THREADS"):
         pass
 
 DEFAULT_CHECKPOINT_SHA256 = "9259c28fab8195b6fcbe5b8186d295fc50adf3376f66945fe55d1f48b6eb9afe"
+TRUSTED_HF_HOSTS = frozenset({"huggingface.co", "www.huggingface.co"})
 MAX_CHECKPOINT_BYTES = 100 * 1024 * 1024  # 100 MB hard download cap
 CHECKPOINT_DOWNLOAD_TIMEOUT_SEC = 60
 _DOWNLOAD_LOCK = threading.Lock()
+
+
+class _TrustedOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Enforce HTTPS redirects and strip Authorization outside trusted huggingface.co hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urlparse(newurl)
+        if target.scheme.lower() != "https" or not target.netloc:
+            raise ValueError("Redirect URL must use HTTPS.")
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is None:
+            return None
+        target_host = (target.hostname or "").lower()
+        if target_host not in TRUSTED_HF_HOSTS:
+            for hdr_dict in (redirected.headers, redirected.unredirected_hdrs):
+                for key in [k for k in list(hdr_dict.keys()) if k.lower() == "authorization"]:
+                    hdr_dict.pop(key, None)
+        return redirected
 
 MODEL_VERSION = "1.0.0-efficientnet_b0_best"
 _TELEMETRY_LOCK = threading.Lock()
@@ -83,6 +103,15 @@ def _ensure_checkpoint() -> Path:
     if len(expected_sha) != 64 or any(c not in "0123456789abcdef" for c in expected_sha):
         raise RuntimeError("MODEL_CHECKPOINT_SHA256 must be a valid 64-character hex SHA-256 digest.")
 
+    hf_token = os.getenv("HF_TOKEN", "").strip()
+    origin_host = (parsed.hostname or "").lower()
+    headers = {"User-Agent": "DermAI-CheckpointLoader/1.0"}
+    if hf_token and origin_host in TRUSTED_HF_HOSTS:
+        headers["Authorization"] = f"Bearer {hf_token}"
+
+    req = urllib.request.Request(download_url, headers=headers, method="GET")
+    opener = urllib.request.build_opener(_TrustedOriginRedirectHandler())
+
     with _DOWNLOAD_LOCK:
         if CHECKPOINT_PATH.is_file():
             return CHECKPOINT_PATH
@@ -91,7 +120,17 @@ def _ensure_checkpoint() -> Path:
         hasher = hashlib.sha256()
         total_bytes = 0
         try:
-            with urllib.request.urlopen(download_url, timeout=CHECKPOINT_DOWNLOAD_TIMEOUT_SEC) as resp:
+            try:
+                resp_ctx = opener.open(req, timeout=CHECKPOINT_DOWNLOAD_TIMEOUT_SEC)
+            except urllib.error.HTTPError as http_exc:
+                if http_exc.code in (401, 403):
+                    raise RuntimeError(
+                        f"Checkpoint download unauthorized (HTTP {http_exc.code}). "
+                        "Verify HF_TOKEN read access for the private repository."
+                    ) from None
+                raise RuntimeError(f"Checkpoint download failed with HTTP {http_exc.code}.") from None
+
+            with resp_ctx as resp:
                 content_len = resp.headers.get("Content-Length")
                 if content_len and int(content_len) > MAX_CHECKPOINT_BYTES:
                     raise RuntimeError(f"Checkpoint download exceeds {MAX_CHECKPOINT_BYTES} byte limit.")
