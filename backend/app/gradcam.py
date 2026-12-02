@@ -1,57 +1,49 @@
 
 from io import BytesIO
 import base64
+import gc
+import logging
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image, ImageOps
-from torchvision.transforms.functional import to_pil_image
 
 from .ai_model import DEVICE, MODEL_VERSION, load_model, transform
 
+logger = logging.getLogger("dermai.gradcam")
+
 
 def generate_gradcam(image_bytes: bytes):
+    logger.info("generate_gradcam start (%d bytes)", len(image_bytes))
     with Image.open(BytesIO(image_bytes)) as img:
         image = ImageOps.exif_transpose(img).convert("RGB")
-
-    input_tensor = transform(image).unsqueeze(0).to(DEVICE)
+        original_224 = image.resize((224, 224))
+        input_tensor = transform(image).unsqueeze(0).to(DEVICE)
 
     model, classes = load_model()
     model.eval()
 
-    activations = []
-    gradients = []
-
-    target_layer = model.features[-1]
-
-    def forward_hook(module, inputs, output):
-        activations.append(output.detach())
-
-    def backward_hook(module, grad_input, grad_output):
-        gradients.append(grad_output[0].detach())
-
-    forward_handle = target_layer.register_forward_hook(
-        forward_hook
-    )
-    backward_handle = target_layer.register_full_backward_hook(
-        backward_hook
-    )
-
+    feat_prev = act = pooled = output = probabilities = None
     try:
+        # Compute backbone features[:-1] without autograd to cut Grad-CAM memory
+        with torch.no_grad():
+            feat_prev = model.features[:-1](input_tensor)
+
         with torch.enable_grad():
-            model.zero_grad(set_to_none=True)
+            feat_prev = feat_prev.detach().requires_grad_(True)
+            act = model.features[-1](feat_prev)
+            act.retain_grad()
+            pooled = model.avgpool(act)
+            output = model.classifier(torch.flatten(pooled, 1))
+            probabilities = torch.softmax(output.detach(), dim=1)
 
-            output = model(input_tensor)
-            probabilities = torch.softmax(output, dim=1)
-
-            predicted_index = output.argmax(dim=1).item()
+            predicted_index = int(output.detach().argmax(dim=1).item())
             score = output[0, predicted_index]
-
             score.backward()
 
-        weights = gradients[0].mean(dim=(2, 3), keepdim=True)
-        cam = (weights * activations[0]).sum(dim=1, keepdim=True)
+        weights = act.grad.detach().mean(dim=(2, 3), keepdim=True)
+        cam = (weights * act.detach()).sum(dim=1, keepdim=True)
 
         cam = F.relu(cam)
         cam = F.interpolate(
@@ -69,8 +61,7 @@ def generate_gradcam(image_bytes: bytes):
         heatmap[:, :, 0] = (cam * 255).astype(np.uint8)
         heatmap[:, :, 1] = ((1 - cam) * 100).astype(np.uint8)
 
-        original = image.resize((224, 224))
-        original_array = np.array(original)
+        original_array = np.array(original_224)
 
         overlay = (
             0.6 * original_array + 0.4 * heatmap
@@ -94,6 +85,7 @@ def generate_gradcam(image_bytes: bytes):
             for cls_name, prob in sorted(class_probs.items(), key=lambda kv: kv[1], reverse=True)[:3]
         ]
 
+        logger.info("generate_gradcam complete: class=%s", classes[predicted_index])
         return {
             "predicted_class": classes[predicted_index],
             "confidence": round(
@@ -107,6 +99,6 @@ def generate_gradcam(image_bytes: bytes):
         }
 
     finally:
-        forward_handle.remove()
-        backward_handle.remove()
+        feat_prev = act = pooled = output = probabilities = None
         model.zero_grad(set_to_none=True)
+        gc.collect()

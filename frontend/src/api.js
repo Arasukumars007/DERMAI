@@ -1,29 +1,49 @@
 // Centralized API service module for DermAI Multi-Role Architecture
-const API_BASE = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
+const API_BASE = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '');
 
 function getToken() {
   return localStorage.getItem('dermai_token') || '';
 }
 
+function isLocalApiBase() {
+  return API_BASE.includes('127.0.0.1') || API_BASE.includes('localhost');
+}
+
 async function request(path, options = {}) {
-  const headers = { ...(options.headers || {}) };
+  const { timeoutMs = 60000, ...fetchOptions } = options;
+  const headers = { ...(fetchOptions.headers || {}) };
   const token = getToken();
 
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
 
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   let response;
 
   try {
     response = await fetch(`${API_BASE}${path}`, {
-      ...options,
+      ...fetchOptions,
       headers,
+      signal: controller.signal,
     });
-  } catch {
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error(
+        `Request timed out after ${Math.round(timeoutMs / 1000)}s waiting for DermAI backend (${API_BASE}). First-time cloud model startup may take up to a minute; please retry.`
+      );
+    }
+    if (isLocalApiBase()) {
+      throw new Error(
+        `Cannot connect to local DermAI backend at ${API_BASE}. Check that FastAPI is running.`
+      );
+    }
     throw new Error(
-      'Cannot connect to DermAI backend. Check that FastAPI is running on port 8000.'
+      `Cannot connect to DermAI backend (${API_BASE}). The server may be waking up, restarting, or experiencing a transient network error. Please retry.`
     );
+  } finally {
+    clearTimeout(timeoutId);
   }
 
   const data = await response.json().catch(() => ({}));
@@ -183,7 +203,7 @@ export const casesApi = {
   uploadImage: (caseId, file) => {
     const form = new FormData();
     form.append('image', file);
-    return request(`/cases/${caseId}/image`, { method: 'POST', body: form });
+    return request(`/cases/${caseId}/image`, { method: 'POST', body: form, timeoutMs: 120000 });
   },
 
   getImageUrl: (filename) => {
@@ -219,6 +239,7 @@ export const aiApi = {
     return request('/ai/gradcam', {
       method: 'POST',
       body: form,
+      timeoutMs: 120000,
     });
   },
 
@@ -230,6 +251,7 @@ export const aiApi = {
     return request('/predict', {
       method: 'POST',
       body: form,
+      timeoutMs: 120000,
     });
   },
 

@@ -1,7 +1,9 @@
 
 from functools import lru_cache
+import gc
 import hashlib
 from io import BytesIO
+import logging
 import os
 from pathlib import Path
 import threading
@@ -9,6 +11,8 @@ import time
 import urllib.error
 from urllib.parse import urlparse
 import urllib.request
+
+logger = logging.getLogger("dermai.ai")
 
 import torch
 import torch.nn as nn
@@ -115,6 +119,12 @@ def _ensure_checkpoint() -> Path:
     with _DOWNLOAD_LOCK:
         if CHECKPOINT_PATH.is_file():
             return CHECKPOINT_PATH
+        logger.info(
+            "Downloading checkpoint from https://%s%s -> %s",
+            origin_host,
+            parsed.path,
+            CHECKPOINT_PATH.name,
+        )
         CHECKPOINT_PATH.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = CHECKPOINT_PATH.with_suffix(".pth.tmp")
         hasher = hashlib.sha256()
@@ -123,6 +133,7 @@ def _ensure_checkpoint() -> Path:
             try:
                 resp_ctx = opener.open(req, timeout=CHECKPOINT_DOWNLOAD_TIMEOUT_SEC)
             except urllib.error.HTTPError as http_exc:
+                logger.error("Checkpoint HTTP error: status=%s host=%s", http_exc.code, origin_host)
                 if http_exc.code in (401, 403):
                     raise RuntimeError(
                         f"Checkpoint download unauthorized (HTTP {http_exc.code}). "
@@ -148,9 +159,13 @@ def _ensure_checkpoint() -> Path:
             if digest != expected_sha:
                 raise RuntimeError(f"Checkpoint SHA-256 mismatch: expected {expected_sha}, got {digest}")
             tmp_path.replace(CHECKPOINT_PATH)
-        except Exception:
+            logger.info("Checkpoint downloaded and SHA-256 verified (%d bytes).", total_bytes)
+        except Exception as exc:
+            logger.error("Checkpoint download failed: %s", exc)
             tmp_path.unlink(missing_ok=True)
             raise
+        finally:
+            gc.collect()
     return CHECKPOINT_PATH
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -178,15 +193,24 @@ transform = transforms.Compose([
 @lru_cache(maxsize=1)
 def load_model():
     ckpt_path = _ensure_checkpoint()
+    logger.info("Loading EfficientNet-B0 checkpoint from %s (device=%s)", ckpt_path.name, DEVICE)
 
-    checkpoint = torch.load(
-        ckpt_path,
-        map_location=DEVICE,
-        weights_only=True,
-    )
+    try:
+        checkpoint = torch.load(
+            ckpt_path,
+            map_location=DEVICE,
+            weights_only=True,
+            mmap=True,
+        )
+    except TypeError:
+        checkpoint = torch.load(
+            ckpt_path,
+            map_location=DEVICE,
+            weights_only=True,
+        )
 
-    classes = checkpoint["classes"]
-    class_to_idx = checkpoint["class_to_idx"]
+    classes = list(checkpoint["classes"])
+    class_to_idx = dict(checkpoint["class_to_idx"])
 
     # Verify class mapping
     expected_classes = sorted(
@@ -206,8 +230,13 @@ def load_model():
     )
 
     model.load_state_dict(checkpoint["model_state_dict"])
+    del checkpoint
+    gc.collect()
+
     model = model.to(DEVICE)
+    model.requires_grad_(False)
     model.eval()
+    logger.info("EfficientNet-B0 model loaded and cached successfully.")
 
     return model, classes
 
@@ -217,6 +246,7 @@ def load_model():
 # --------------------------------------------------
 
 def predict_skin_image(image_bytes: bytes):
+    logger.info("predict_skin_image start (%d bytes)", len(image_bytes))
     try:
         with Image.open(BytesIO(image_bytes)) as image:
             image = ImageOps.exif_transpose(image).convert("RGB")
@@ -234,15 +264,18 @@ def predict_skin_image(image_bytes: bytes):
         probabilities = torch.softmax(outputs, dim=1)[0]
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
+    predicted_index = int(torch.argmax(probabilities).item())
+    probs_list = [float(probabilities[i].item()) for i in range(len(classes))]
+    del input_tensor, outputs, probabilities
+    gc.collect()
+
     with _TELEMETRY_LOCK:
         _INFERENCE_STATS["total_inferences"] += 1
         _INFERENCE_STATS["total_inference_ms"] += elapsed_ms
         _INFERENCE_STATS["last_inference_ms"] = elapsed_ms
 
-    predicted_index = int(torch.argmax(probabilities).item())
-
     class_probabilities = {
-        classes[i]: round(float(probabilities[i].item()), 6)
+        classes[i]: round(probs_list[i], 6)
         for i in range(len(classes))
     }
     top_predictions = [
@@ -250,13 +283,13 @@ def predict_skin_image(image_bytes: bytes):
         for cls_name, prob in sorted(class_probabilities.items(), key=lambda kv: kv[1], reverse=True)[:3]
     ]
 
+    logger.info("predict_skin_image complete: class=%s conf=%.4f ms=%.2f", classes[predicted_index], probs_list[predicted_index], elapsed_ms)
+
     return {
         "model": "EfficientNet-B0",
         "model_version": MODEL_VERSION,
         "predicted_class": classes[predicted_index],
-        "confidence": round(
-            float(probabilities[predicted_index].item()), 6
-        ),
+        "confidence": round(probs_list[predicted_index], 6),
         "class_probabilities": class_probabilities,
         "top_predictions": top_predictions,
         "inference_ms": elapsed_ms,

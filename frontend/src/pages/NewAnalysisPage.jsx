@@ -47,6 +47,55 @@ export default function NewAnalysisPage() {
   const [errorMsg, setErrorMsg] = useState('');
   const [fieldErrors, setFieldErrors] = useState({});
   const [selectedCaseModal, setSelectedCaseModal] = useState(null);
+  const [retryingAi, setRetryingAi] = useState(false);
+
+  const runPredictionAndGradcam = async (targetFile, targetCaseId) => {
+    setPredictionError('');
+    setGradcamError('');
+    let predictSucceeded = false;
+    let skipGradcamDueToServerOutage = false;
+
+    try {
+      const result = await aiApi.predict(targetFile, targetCaseId);
+      setPrediction(result);
+      predictSucceeded = true;
+    } catch (predictionErr) {
+      console.error('[DermAI] POST /predict failed:', predictionErr);
+      setPredictionError(predictionErr.message || 'AI prediction failed.');
+      if (!predictionErr.status || predictionErr.status >= 500) {
+        skipGradcamDueToServerOutage = true;
+      }
+    }
+
+    setProgress(85);
+    if (skipGradcamDueToServerOutage && !predictSucceeded) {
+      setGradcamError(
+        'Grad-CAM visualization was skipped because the AI prediction service did not respond. Please retry once the server is ready.'
+      );
+      return;
+    }
+
+    try {
+      const gradcamResult = await aiApi.gradcam(targetFile);
+      if (!gradcamResult?.gradcam_image) {
+        throw new Error('The API did not return a Grad-CAM image.');
+      }
+      setGradcam(gradcamResult);
+    } catch (err) {
+      console.error('[DermAI] POST /ai/gradcam failed:', err);
+      setGradcamError(err.message || 'Grad-CAM visualization failed.');
+    }
+  };
+
+  const handleRetryAi = async () => {
+    if (!file || !createdCase?.id || retryingAi) return;
+    setRetryingAi(true);
+    try {
+      await runPredictionAndGradcam(file, createdCase.id);
+    } finally {
+      setRetryingAi(false);
+    }
+  };
   const fileInputRef = useRef(null);
 
   const handleFileSelect = (selected) => {
@@ -136,35 +185,14 @@ export default function NewAnalysisPage() {
       setCreatedCase(processedCase);
       setProgress(70);
 
-      // Step 3: Run EfficientNet-B0 prediction
-      try {
-        const result = await aiApi.predict(file, newCase.id);
-        setPrediction(result);
-      } catch (predictionErr) {
-        setPredictionError(
-          predictionErr.message || 'AI prediction failed.'
-        );
-      }
-
-      // Step 4: Generate an explainability heatmap (independent of prediction).
-      setProgress(85);
-      try {
-        const gradcamResult = await aiApi.gradcam(file);
-        if (!gradcamResult?.gradcam_image) {
-          throw new Error('The API did not return a Grad-CAM image.');
-        }
-        setGradcam(gradcamResult);
-      } catch (err) {
-        setGradcamError(
-          err.message || 'Grad-CAM visualization failed.'
-        );
-      }
-
+      // Step 3 & Step 4: Run EfficientNet-B0 prediction and Grad-CAM
+      await runPredictionAndGradcam(file, newCase.id);
 
       setProgress(100);
       setStep('done');
 
     } catch (err) {
+      console.error('[DermAI] Case creation or image upload failed:', err);
       setErrorMsg(
         err.message ||
         'Image upload or preprocessing failed. Please verify the file.'
@@ -337,11 +365,22 @@ export default function NewAnalysisPage() {
             ) : (
               <div className="alert alert-warning">
                 <AlertTriangle size={20} />
-                <div>
+                <div style={{ flex: 1 }}>
                   <strong>Prediction unavailable</strong>
                   <p>
                     {predictionError || 'The AI prediction could not be completed.'}
                   </p>
+                  {file && createdCase?.id && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      style={{ marginTop: 10 }}
+                      onClick={handleRetryAi}
+                      disabled={retryingAi}
+                    >
+                      <RefreshCw size={14} /> {retryingAi ? 'Retrying AI Analysis...' : 'Retry AI Prediction & Grad-CAM'}
+                    </button>
+                  )}
                 </div>
               </div>
             )}

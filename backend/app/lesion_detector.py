@@ -114,28 +114,34 @@ def detect_lesion(
         return _failure_result(f"Unsupported image_input type: {type(image_input)}")
 
     orig_w, orig_h = orig_img.size
-    total_pixels = orig_w * orig_h
     if orig_w < 32 or orig_h < 32:
         return _failure_result("Image resolution is too small for lesion localization.")
 
+    # Bound working canvas to <=768px to prevent multi-megapixel CPU/memory spikes
+    max_analysis_dim = 768
+    if max(orig_w, orig_h) > max_analysis_dim:
+        work_img = orig_img.copy()
+        work_img.thumbnail((max_analysis_dim, max_analysis_dim), Image.Resampling.BILINEAR)
+    else:
+        work_img = orig_img
+
+    work_w, work_h = work_img.size
+    work_pixels = work_w * work_h
+
     # 2. Convert to Grayscale & Apply Gaussian Smoothing
-    gray_img = orig_img.convert("L")
+    gray_img = work_img.convert("L")
     gray_arr = np.array(gray_img, dtype=np.float32)
 
-    # Scale sigma according to image resolution
-    sigma = max(1.5, min(orig_w, orig_h) / 120.0)
+    # Scale sigma according to working resolution
+    sigma = max(1.5, min(work_w, work_h) / 120.0)
     smoothed = ndi.gaussian_filter(gray_arr, sigma=sigma)
 
     # 3. Compute Foreground Lesion Mask
-    # In clinical skin photography, pigmented lesions are darker than surrounding normal skin
     otsu_thresh = _compute_otsu_threshold(smoothed)
     raw_mask = smoothed < otsu_thresh
 
-    # Morphological refinement:
-    # A) Hole filling to create a solid lesion region
     filled = ndi.binary_fill_holes(raw_mask)
-    # B) Structuring element proportional to image scale
-    struct_size = max(3, int(min(orig_w, orig_h) / 100))
+    struct_size = max(3, int(min(work_w, work_h) / 100))
     struct = np.ones((struct_size, struct_size), dtype=bool)
     opened = ndi.binary_opening(filled, structure=struct)
     closed = ndi.binary_closing(opened, structure=struct)
@@ -146,35 +152,29 @@ def detect_lesion(
         return _failure_result("No foreground candidate regions identified after binarization.")
 
     candidates = []
-    center_x, center_y = orig_w / 2.0, orig_h / 2.0
-    diag_length = (orig_w**2 + orig_h**2) ** 0.5
+    center_x, center_y = work_w / 2.0, work_h / 2.0
+    diag_length = (work_w**2 + work_h**2) ** 0.5
 
     for label_id in range(1, num_features + 1):
         comp_mask = (labeled == label_id)
         area = int(np.sum(comp_mask))
-        area_pct = float((area / total_pixels) * 100.0)
+        area_pct = float((area / work_pixels) * 100.0)
 
-        # Check for border touch (vignette / camera shadow / border artifacts)
         touches_top = np.any(comp_mask[:BORDER_MARGIN_PIXELS, :])
         touches_bottom = np.any(comp_mask[-BORDER_MARGIN_PIXELS:, :])
         touches_left = np.any(comp_mask[:, :BORDER_MARGIN_PIXELS])
         touches_right = np.any(comp_mask[:, -BORDER_MARGIN_PIXELS:])
         touches_border = bool(touches_top or touches_bottom or touches_left or touches_right)
 
-        # Extract coordinates
         rows, cols = np.where(comp_mask)
         ymin, ymax = int(np.min(rows)), int(np.max(rows))
         xmin, xmax = int(np.min(cols)), int(np.max(cols))
-
-        bbox_w = xmax - xmin + 1
-        bbox_h = ymax - ymin + 1
 
         comp_cx = (xmin + xmax) / 2.0
         comp_cy = (ymin + ymax) / 2.0
         dist_to_center = float(((comp_cx - center_x) ** 2 + (comp_cy - center_y) ** 2) ** 0.5)
         norm_dist_center = dist_to_center / (diag_length / 2.0 + 1e-6)
 
-        # Calculate luminance contrast against local surround
         comp_mean_lum = float(np.mean(gray_arr[comp_mask]))
         bg_mask = ~comp_mask
         bg_mean_lum = float(np.mean(gray_arr[bg_mask])) if np.any(bg_mask) else 255.0
@@ -182,25 +182,21 @@ def detect_lesion(
 
         candidates.append({
             "label_id": label_id,
-            "mask": comp_mask,
             "area": area,
             "area_pct": area_pct,
             "touches_border": touches_border,
             "bbox": [xmin, ymin, xmax, ymax],
-            "bbox_dim": [bbox_w, bbox_h],
             "norm_dist_center": norm_dist_center,
             "contrast_diff": contrast_diff,
         })
 
-    # 5. Filter Candidates: exclude border-touching artifacts and extreme sizes
+    # 5. Filter Candidates
     valid_candidates = [
         c for c in candidates
         if not c["touches_border"] and (MIN_AREA_PERCENT <= c["area_pct"] <= MAX_AREA_PERCENT)
     ]
 
-    # If all candidates touch border, evaluate if there is a primary center candidate
     if not valid_candidates:
-        # Check if there is an interior candidate slightly below min area
         small_interior = [
             c for c in candidates
             if not c["touches_border"] and c["area_pct"] >= 0.15
@@ -213,21 +209,34 @@ def detect_lesion(
                 "touch image borders (vignetting/shadow) or fall outside expected lesion size bounds."
             )
 
-    # 6. Rank Candidates: Combine centrality (dermatological focus) and saliency contrast
-    # Lower score is better: norm_dist_center * 1.5 - (contrast_diff / 100.0)
     best_candidate = min(
         valid_candidates,
         key=lambda c: (c["norm_dist_center"] * 1.5) - (min(c["contrast_diff"], 80.0) / 100.0)
     )
 
-    xmin, ymin, xmax, ymax = best_candidate["bbox"]
-    # Add slight padding (3%) for ROI visualization while clamping to frame
+    best_mask_work = (labeled == best_candidate["label_id"])
+    wxmin, wymin, wxmax, wymax = best_candidate["bbox"]
+    scale_x = orig_w / work_w
+    scale_y = orig_h / work_h
+
+    xmin = int(round(wxmin * scale_x))
+    ymin = int(round(wymin * scale_y))
+    xmax = int(round(wxmax * scale_x))
+    ymax = int(round(wymax * scale_y))
+
     pad_x = int((xmax - xmin) * 0.04)
     pad_y = int((ymax - ymin) * 0.04)
     roi_xmin = max(0, xmin - pad_x)
     roi_ymin = max(0, ymin - pad_y)
     roi_xmax = min(orig_w - 1, xmax + pad_x)
     roi_ymax = min(orig_h - 1, ymax + pad_y)
+
+    w_pad_x = int((wxmax - wxmin) * 0.04)
+    w_pad_y = int((wymax - wymin) * 0.04)
+    w_roi_xmin = max(0, wxmin - w_pad_x)
+    w_roi_ymin = max(0, wymin - w_pad_y)
+    w_roi_xmax = min(work_w - 1, wxmax + w_pad_x)
+    w_roi_ymax = min(work_h - 1, wymax + w_pad_y)
 
     bbox = [roi_xmin, roi_ymin, roi_xmax, roi_ymax]
     bbox_normalized = [
@@ -237,33 +246,23 @@ def detect_lesion(
         round(roi_ymax / orig_h, 4),
     ]
 
-    # 7. Generate Visual Artifacts
-    # A) Binary Mask (255 for lesion, 0 for background)
-    mask_arr = np.zeros((orig_h, orig_w), dtype=np.uint8)
-    mask_arr[best_candidate["mask"]] = 255
+    # 7. Generate Visual Artifacts at bounded resolution
+    mask_arr = np.zeros((work_h, work_w), dtype=np.uint8)
+    mask_arr[best_mask_work] = 255
     mask_img = Image.fromarray(mask_arr, mode="L")
 
-    # B) Overlay Image (Bounding box + translucent mask tint)
-    overlay_img = orig_img.copy()
-    # Create translucent red tint on mask
-    tint_layer = Image.new("RGBA", (orig_w, orig_h), (220, 38, 38, 0)) # Red
-    tint_draw = ImageDraw.Draw(tint_layer)
-    # Put color on mask pixels
-    tint_arr = np.zeros((orig_h, orig_w, 4), dtype=np.uint8)
-    tint_arr[best_candidate["mask"]] = [220, 38, 38, 70] # Red with ~27% opacity
+    tint_arr = np.zeros((work_h, work_w, 4), dtype=np.uint8)
+    tint_arr[best_mask_work] = [220, 38, 38, 70]
     tint_layer = Image.fromarray(tint_arr, mode="RGBA")
-    
-    overlay_img = overlay_img.convert("RGBA")
-    overlay_img = Image.alpha_composite(overlay_img, tint_layer).convert("RGB")
-    
-    # Draw high-visibility bounding box
-    draw = ImageDraw.Draw(overlay_img)
-    line_width = max(2, int(min(orig_w, orig_h) / 200))
-    # Outer dark outline + inner bright teal/red box for visibility on all skin tones
-    draw.rectangle([roi_xmin, roi_ymin, roi_xmax, roi_ymax], outline="#0284c7", width=line_width + 1)
-    draw.rectangle([roi_xmin, roi_ymin, roi_xmax, roi_ymax], outline="#06b6d4", width=line_width)
 
-    # C) Cropped ROI
+    overlay_img = work_img.convert("RGBA")
+    overlay_img = Image.alpha_composite(overlay_img, tint_layer).convert("RGB")
+
+    draw = ImageDraw.Draw(overlay_img)
+    line_width = max(2, int(min(work_w, work_h) / 200))
+    draw.rectangle([w_roi_xmin, w_roi_ymin, w_roi_xmax, w_roi_ymax], outline="#0284c7", width=line_width + 1)
+    draw.rectangle([w_roi_xmin, w_roi_ymin, w_roi_xmax, w_roi_ymax], outline="#06b6d4", width=line_width)
+
     roi_img = orig_img.crop((roi_xmin, roi_ymin, roi_xmax + 1, roi_ymax + 1))
 
     # 8. Save Artifacts if Output Directory is Specified

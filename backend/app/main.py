@@ -1,5 +1,5 @@
-from .ai_model import get_inference_telemetry, load_model as load_ai_model, predict_skin_image
 import logging
+import sys
 import time
 
 import os
@@ -27,12 +27,6 @@ from sqlalchemy.exc import IntegrityError
 from dotenv import load_dotenv
 
 from fastapi import File, UploadFile, HTTPException
-
-from .gradcam import generate_gradcam
-from .iqa import assess_image_quality
-from .lesion_detector import detect_lesion
-
-
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
@@ -408,6 +402,25 @@ def process_and_save_image(raw_bytes: bytes, filename: str = "upload.jpg"):
     return original_name, processed_name
 
 
+def _current_inference_telemetry() -> dict:
+    """Return inference telemetry without eagerly importing PyTorch at API boot."""
+    ai_mod = sys.modules.get("backend.app.ai_model") or sys.modules.get("app.ai_model")
+    if ai_mod is not None:
+        return ai_mod.get_inference_telemetry()
+
+    default_ckpt = Path(__file__).resolve().parents[2] / "training" / "outputs" / "efficientnet_b0_best.pth"
+    ckpt_path = Path(os.getenv("MODEL_CHECKPOINT_PATH", str(default_ckpt)))
+    return {
+        "model_loaded": False,
+        "model_name": "EfficientNet-B0",
+        "model_version": "1.0.0-efficientnet_b0_best",
+        "checkpoint_exists": ckpt_path.is_file(),
+        "total_inferences": 0,
+        "avg_inference_ms": None,
+        "last_inference_ms": None,
+    }
+
+
 def process_case_image(raw_bytes: bytes, filename: str = "upload.jpg") -> dict:
     """
     Executes full pipeline for case image upload:
@@ -415,6 +428,9 @@ def process_case_image(raw_bytes: bytes, filename: str = "upload.jpg") -> dict:
     2. Algorithmic Image Quality Assessment (assess_image_quality)
     3. Experimental Lesion Localization (detect_lesion)
     """
+    from .iqa import assess_image_quality
+    from .lesion_detector import detect_lesion
+
     original_name, processed_name = process_and_save_image(raw_bytes, filename)
     orig_path = UPLOAD_DIR / original_name
 
@@ -463,7 +479,7 @@ def create_notification(
 
 @app.get("/health")
 def health():
-    telemetry = get_inference_telemetry()
+    telemetry = _current_inference_telemetry()
     if telemetry["model_loaded"]:
         model_readiness = "loaded"
     elif telemetry["checkpoint_exists"]:
@@ -1295,8 +1311,15 @@ async def upload_image(
 
 
     raw = await image.read()
+    app_logger.info("POST /cases/%s/image start: bytes=%d content_type=%s", case_id, len(raw), image.content_type)
 
     img_info = process_case_image(raw, image.filename or "upload.jpg")
+    app_logger.info(
+        "POST /cases/%s/image processed: quality=%s loc=%s",
+        case_id,
+        img_info["iqa"]["overall_quality"],
+        img_info["localization"]["localization_status"],
+    )
 
 
 
@@ -2442,7 +2465,7 @@ def admin_system_health(
 
 
 
-    telemetry = get_inference_telemetry()
+    telemetry = _current_inference_telemetry()
 
     return {
 
@@ -2665,7 +2688,14 @@ async def predict_image(
 
 
     try:
+        from .ai_model import predict_skin_image
 
+        app_logger.info(
+            "POST /predict start: case_id=%s bytes=%d content_type=%s",
+            case_id,
+            len(raw_bytes),
+            image.content_type,
+        )
         result = predict_skin_image(raw_bytes)
 
 
@@ -2693,6 +2723,12 @@ async def predict_image(
         db.commit()
 
         db.refresh(prediction_record)
+        app_logger.info(
+            "POST /predict persisted: case_id=%s prediction_id=%s class=%s",
+            case.id,
+            prediction_record.id,
+            result["predicted_class"],
+        )
 
 
 
@@ -2827,9 +2863,11 @@ async def gradcam_prediction(
 
 
     try:
+        from .gradcam import generate_gradcam
 
+        app_logger.info("POST /ai/gradcam start: bytes=%d content_type=%s", len(image_bytes), file.content_type)
         result = generate_gradcam(image_bytes)
-
+        app_logger.info("POST /ai/gradcam complete: class=%s", result.get("predicted_class"))
         return result
 
 
@@ -2937,6 +2975,8 @@ def get_case_image_quality(
         if case.image_filename:
             orig_path = UPLOAD_DIR / case.image_filename
             if orig_path.is_file():
+                from .iqa import assess_image_quality
+
                 details = assess_image_quality(orig_path)
                 case.image_quality_status = details["overall_quality"]
                 case.image_quality_details = details
