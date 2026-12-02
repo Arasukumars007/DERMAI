@@ -64,12 +64,26 @@ def run_migrations_and_seed():
                 if "roi_filename" not in case_cols:
                     conn.execute(text("ALTER TABLE cases ADD COLUMN roi_filename VARCHAR(255)"))
                     conn.commit()
+                if "localization_method" not in case_cols:
+                    conn.execute(text("ALTER TABLE cases ADD COLUMN localization_method VARCHAR(160)"))
+                    conn.commit()
+                if "localization_failure_reason" not in case_cols:
+                    conn.execute(text("ALTER TABLE cases ADD COLUMN localization_failure_reason TEXT"))
+                    conn.commit()
 
                 # Migrate legacy 'user' role to 'patient'
                 conn.execute(text("UPDATE users SET role = 'patient' WHERE role = 'user'"))
                 conn.commit()
         except Exception as e:
             logger.warning(f"Migration check warning: {e}")
+    elif engine.dialect.name == "postgresql":
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("ALTER TABLE cases ADD COLUMN IF NOT EXISTS localization_method VARCHAR(160)"))
+                conn.execute(text("ALTER TABLE cases ADD COLUMN IF NOT EXISTS localization_failure_reason TEXT"))
+                conn.commit()
+        except Exception as e:
+            logger.warning(f"PostgreSQL migration check warning: {e}")
 
     # 2. Seed default demo accounts only in local development
     if os.getenv("APP_ENV", "development").strip().lower() == "production":

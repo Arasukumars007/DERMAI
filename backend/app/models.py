@@ -33,6 +33,8 @@ class Case(Base):
     image_quality_status = Column(String(40), default="not_assessed")
     image_quality_details = Column(JSON, nullable=True)
     localization_status = Column(String(50), default="not_attempted", nullable=True)
+    localization_method = Column(String(160), nullable=True)
+    localization_failure_reason = Column(Text, nullable=True)
     lesion_bbox = Column(JSON, nullable=True)
     mask_filename = Column(String(255), nullable=True)
     overlay_filename = Column(String(255), nullable=True)

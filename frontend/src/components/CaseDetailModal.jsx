@@ -720,7 +720,11 @@ export default function CaseDetailModal({
                             </div>
                           )}
                           <div style={{ fontSize: '0.72rem', color: '#e2e8f0', textAlign: 'left' }}>
-                            <div><strong>Method:</strong> Otsu-Morphological Saliency</div>
+                            <div><strong>Status:</strong> {activeCase.localization_status || 'success'}</div>
+                            <div>
+                              <strong>Method:</strong>{' '}
+                              {activeCase.localization_method || 'CLAHE-LAB Adaptive Otsu + MRF Refinement'}
+                            </div>
                             <div>
                               <strong>Bounding Box:</strong>{' '}
                               {Array.isArray(activeCase.lesion_bbox)
@@ -733,8 +737,15 @@ export default function CaseDetailModal({
                     ) : (
                       <div style={{ padding: 'var(--space-4)', color: '#f59e0b' }}>
                         <AlertTriangle size={24} style={{ margin: '0 auto var(--space-2)' }} />
+                        <p style={{ fontSize: '0.8rem', margin: '0 0 4px 0', fontWeight: 600 }}>
+                          Status: {activeCase.localization_status || 'failed'}
+                        </p>
                         <p style={{ fontSize: '0.8rem', margin: 0 }}>
-                          Lesion localization could not isolate a candidate region in this photo.
+                          {activeCase.localization_failure_reason ||
+                            'Lesion localization could not isolate a candidate region in this photo.'}
+                        </p>
+                        <p style={{ fontSize: '0.7rem', margin: '6px 0 0 0', opacity: 0.8 }}>
+                          Full-image AI classification and Grad-CAM operate independently of localization.
                         </p>
                       </div>
                     )}

@@ -654,16 +654,24 @@ export default function NewAnalysisPage() {
                       : 'Detected'}
                   </div>
                   <div>
-                    <strong>Method:</strong> Otsu-Morphological Saliency (Experimental CV)
+                    <strong>Method:</strong>{' '}
+                    {createdCase.localization_method ||
+                      'CLAHE-LAB Adaptive Otsu + MRF Refinement (Experimental CV)'}
                   </div>
                 </div>
               </div>
             ) : (
               <div className="alert alert-warning">
                 <AlertTriangle size={18} />
-                <span>
-                  Lesion localization could not reliably isolate an interior lesion candidate in this image.
-                </span>
+                <div>
+                  <div>
+                    {createdCase.localization_failure_reason ||
+                      'Lesion localization could not reliably isolate a bounded lesion candidate in this image.'}
+                  </div>
+                  <small style={{ display: 'block', marginTop: 4, opacity: 0.85 }}>
+                    Full-image EfficientNet-B0 classification and Grad-CAM remain independent of experimental localization.
+                  </small>
+                </div>
               </div>
             )}
 

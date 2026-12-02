@@ -954,6 +954,10 @@ async def create_case(
 
         case.localization_status = img_info["localization"]["localization_status"]
 
+        case.localization_method = img_info["localization"].get("localization_method")
+
+        case.localization_failure_reason = img_info["localization"].get("failure_reason")
+
         case.lesion_bbox = img_info["localization"]["bbox"]
 
         case.mask_filename = img_info["localization"]["mask_filename"]
@@ -1332,6 +1336,10 @@ async def upload_image(
     case.image_quality_details = img_info["iqa"]
 
     case.localization_status = img_info["localization"]["localization_status"]
+
+    case.localization_method = img_info["localization"].get("localization_method")
+
+    case.localization_failure_reason = img_info["localization"].get("failure_reason")
 
     case.lesion_bbox = img_info["localization"]["bbox"]
 
@@ -3006,6 +3014,8 @@ def get_case_lesion_localization(
 
     return {
         "localization_status": case.localization_status or "not_attempted",
+        "localization_method": case.localization_method,
+        "failure_reason": case.localization_failure_reason,
         "bbox": case.lesion_bbox,
         "mask_filename": case.mask_filename,
         "overlay_filename": case.overlay_filename,
@@ -3104,6 +3114,8 @@ def export_case_report(
         },
         "lesion_localization": {
             "status": case.localization_status,
+            "method": case.localization_method,
+            "failure_reason": case.localization_failure_reason,
             "bbox": case.lesion_bbox,
             "note": "Experimental heuristic computer-vision region proposal only; not clinically validated.",
         },

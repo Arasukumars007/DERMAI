@@ -111,6 +111,8 @@ class CaseOut(BaseModel):
     image_quality_status: str = "not_assessed"
     image_quality_details: dict | None = None
     localization_status: str | None = None
+    localization_method: str | None = None
+    localization_failure_reason: str | None = None
     lesion_bbox: list[int] | None = None
     mask_filename: str | None = None
     overlay_filename: str | None = None
