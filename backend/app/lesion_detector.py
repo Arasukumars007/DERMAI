@@ -29,6 +29,8 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 import scipy.ndimage as ndi
 
+from .memory_utils import MAX_WORKING_IMAGE_DIM, open_bounded_rgb, release_memory
+
 
 METHOD_NAME = "CLAHE-LAB Adaptive Otsu + MRF Refinement (Experimental CV)"
 METHOD_VERSION = "2.0.0-experimental"
@@ -39,6 +41,7 @@ RESEARCH_DISCLAIMER = (
 )
 
 # Filtering & memory safety parameters
+MAX_WORKING_DIM = MAX_WORKING_IMAGE_DIM
 MAX_ANALYSIS_DIM = 768
 MIN_AREA_PERCENT = 0.15    # Minimum fraction of canvas area for a valid lesion candidate
 MAX_AREA_PERCENT = 85.0    # Maximum fraction of canvas area (beyond this is full frame)
@@ -490,46 +493,41 @@ def detect_lesion(
     - candidate_area_pixels, candidate_area_percent
     - failure_reason, localization_method, method_version, disclaimer
     """
-    orig_img: Image.Image | None = None
+    work_base: Image.Image | None = None
     work_img: Image.Image | None = None
 
     try:
-        # 1. Load image, standardize EXIF orientation, convert to RGB
-        if isinstance(image_input, Image.Image):
-            orig_img = ImageOps.exif_transpose(image_input).convert("RGB")
-        elif isinstance(image_input, (str, Path)):
-            p = Path(image_input)
-            if not p.is_file():
-                return _failure_result(f"Image file not found: {p}")
-            try:
-                with Image.open(p) as loaded:
-                    orig_img = ImageOps.exif_transpose(loaded).convert("RGB")
-            except Exception as e:
-                return _failure_result(f"Failed to open image file: {e}")
-        elif isinstance(image_input, (bytes, bytearray)):
-            try:
-                with Image.open(BytesIO(bytes(image_input))) as loaded:
-                    orig_img = ImageOps.exif_transpose(loaded).convert("RGB")
-            except Exception as e:
-                return _failure_result(f"Failed to decode image bytes: {e}")
-        else:
+        # 1. Load image once bounded to <=1600px working dim while preserving true EXIF-adjusted dims
+        if isinstance(image_input, (str, Path)) and not Path(image_input).is_file():
+            return _failure_result(f"Image file not found: {image_input}")
+        if not isinstance(image_input, (Image.Image, str, Path, bytes, bytearray)):
             return _failure_result(f"Unsupported image_input type: {type(image_input)}")
+        try:
+            work_base, orig_w, orig_h, _ = open_bounded_rgb(
+                image_input,
+                max_dim=MAX_WORKING_DIM,
+                draft_target=MAX_WORKING_DIM,
+                resampling=Image.Resampling.BILINEAR,
+            )
+        except Exception as e:
+            prefix_msg = "Failed to open image file" if isinstance(image_input, (str, Path)) else "Failed to decode image bytes"
+            return _failure_result(f"{prefix_msg}: {e}")
 
-        orig_w, orig_h = orig_img.size
         if orig_w < 32 or orig_h < 32:
             return _failure_result("Image resolution is too small for lesion localization.")
 
-        # 2. Bound working canvas to <=768px without holding large raw buffers alongside NumPy arrays
-        if max(orig_w, orig_h) > MAX_ANALYSIS_DIM:
-            scale = MAX_ANALYSIS_DIM / float(max(orig_w, orig_h))
-            target_w = max(1, int(round(orig_w * scale)))
-            target_h = max(1, int(round(orig_h * scale)))
-            work_img = orig_img.resize((target_w, target_h), Image.Resampling.BILINEAR)
-            if (orig_w * orig_h > 1_200_000 or not output_dir) and isinstance(image_input, (str, Path, bytes, bytearray)):
-                orig_img.close()
-                orig_img = None
+        # 2. Bound working analysis canvas to <=768px without holding large full-res buffers
+        base_w, base_h = work_base.size
+        if max(base_w, base_h) > MAX_ANALYSIS_DIM:
+            scale = MAX_ANALYSIS_DIM / float(max(base_w, base_h))
+            target_w = max(1, int(round(base_w * scale)))
+            target_h = max(1, int(round(base_h * scale)))
+            work_img = work_base.resize((target_w, target_h), Image.Resampling.BILINEAR)
+            if not output_dir:
+                work_base.close()
+                work_base = None
         else:
-            work_img = orig_img.copy()
+            work_img = work_base if not output_dir else work_base.copy()
         work_w, work_h = work_img.size
 
         arr_u8 = np.asarray(work_img, dtype=np.uint8)
@@ -710,29 +708,35 @@ def detect_lesion(
             draw.rectangle([w_roi_xmin, w_roi_ymin, w_roi_xmax, w_roi_ymax], outline="#0284c7", width=line_width + 1)
             draw.rectangle([w_roi_xmin, w_roi_ymin, w_roi_xmax, w_roi_ymax], outline="#06b6d4", width=line_width)
 
-            if orig_img is None:
-                if isinstance(image_input, (str, Path)):
-                    with Image.open(image_input) as loaded:
-                        orig_img = ImageOps.exif_transpose(loaded).convert("RGB")
-                elif isinstance(image_input, (bytes, bytearray)):
-                    with Image.open(BytesIO(bytes(image_input))) as loaded:
-                        orig_img = ImageOps.exif_transpose(loaded).convert("RGB")
-            roi_img = orig_img.crop((roi_xmin, roi_ymin, roi_xmax + 1, roi_ymax + 1))
-            if isinstance(image_input, (str, Path, bytes, bytearray)):
-                orig_img.close()
-                orig_img = None
+            if work_base is None:
+                work_base, _, _, _ = open_bounded_rgb(
+                    image_input,
+                    max_dim=MAX_WORKING_DIM,
+                    draft_target=MAX_WORKING_DIM,
+                    resampling=Image.Resampling.BILINEAR,
+                )
+            base_w, base_h = work_base.size
+            b_scale_x = base_w / float(orig_w)
+            b_scale_y = base_h / float(orig_h)
+            crop_x0 = max(0, min(base_w - 2, int(round(roi_xmin * b_scale_x))))
+            crop_y0 = max(0, min(base_h - 2, int(round(roi_ymin * b_scale_y))))
+            crop_x1 = min(base_w - 1, max(crop_x0 + 1, int(round(roi_xmax * b_scale_x))))
+            crop_y1 = min(base_h - 1, max(crop_y0 + 1, int(round(roi_ymax * b_scale_y))))
+            roi_img = work_base.crop((crop_x0, crop_y0, crop_x1 + 1, crop_y1 + 1))
+            work_base.close()
+            work_base = None
 
             mask_filename = f"{prefix}_mask.png"
             overlay_filename = f"{prefix}_overlay.png"
             roi_filename = f"{prefix}_roi.jpg"
 
-            mask_img.save(out_path / mask_filename, format="PNG", optimize=True)
-            overlay_img.save(out_path / overlay_filename, format="PNG", optimize=True)
+            mask_img.save(out_path / mask_filename, format="PNG", compress_level=2)
+            overlay_img.save(out_path / overlay_filename, format="PNG", compress_level=2)
             roi_path = out_path / roi_filename
-            roi_img.save(roi_path, format="JPEG", quality=92, optimize=True)
+            roi_img.save(roi_path, format="JPEG", quality=90)
             if roi_path.stat().st_size > 10 * 1024 * 1024:
-                for q in (84, 75, 65):
-                    roi_img.save(roi_path, format="JPEG", quality=q, optimize=True)
+                for q in (82, 72, 62):
+                    roi_img.save(roi_path, format="JPEG", quality=q)
                     if roi_path.stat().st_size <= 10 * 1024 * 1024:
                         break
 
@@ -755,11 +759,11 @@ def detect_lesion(
             "disclaimer": RESEARCH_DISCLAIMER,
         }
     finally:
-        if work_img is not None and work_img is not orig_img:
+        if work_img is not None and work_img is not work_base and work_img is not image_input:
             work_img.close()
-        if orig_img is not None and not isinstance(image_input, Image.Image):
-            orig_img.close()
-        gc.collect()
+        if work_base is not None and work_base is not image_input:
+            work_base.close()
+        release_memory()
 
 
 def _failure_result(reason: str, method: str = METHOD_NAME) -> dict[str, Any]:

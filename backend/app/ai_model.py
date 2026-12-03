@@ -19,9 +19,13 @@ import torch.nn as nn
 from PIL import Image, ImageOps, UnidentifiedImageError
 from torchvision import models, transforms
 
+from .memory_utils import release_memory
+
 if os.getenv("TORCH_NUM_THREADS"):
     try:
-        torch.set_num_threads(max(1, int(os.getenv("TORCH_NUM_THREADS", "1"))))
+        num_threads = max(1, int(os.getenv("TORCH_NUM_THREADS", "1")))
+        torch.set_num_threads(num_threads)
+        torch.set_num_interop_threads(1)
     except Exception:
         pass
 
@@ -30,6 +34,7 @@ TRUSTED_HF_HOSTS = frozenset({"huggingface.co", "www.huggingface.co"})
 MAX_CHECKPOINT_BYTES = 100 * 1024 * 1024  # 100 MB hard download cap
 CHECKPOINT_DOWNLOAD_TIMEOUT_SEC = 60
 _DOWNLOAD_LOCK = threading.Lock()
+_MODEL_LOAD_LOCK = threading.Lock()
 
 
 class _TrustedOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -191,7 +196,7 @@ transform = transforms.Compose([
 # --------------------------------------------------
 
 @lru_cache(maxsize=1)
-def load_model():
+def _load_model_cached():
     ckpt_path = _ensure_checkpoint()
     logger.info("Loading EfficientNet-B0 checkpoint from %s (device=%s)", ckpt_path.name, DEVICE)
 
@@ -229,16 +234,31 @@ def load_model():
         len(classes),
     )
 
-    model.load_state_dict(checkpoint["model_state_dict"])
+    try:
+        model.load_state_dict(checkpoint["model_state_dict"], assign=True)
+    except TypeError:
+        model.load_state_dict(checkpoint["model_state_dict"])
     del checkpoint
-    gc.collect()
 
     model = model.to(DEVICE)
     model.requires_grad_(False)
     model.eval()
+    release_memory()
     logger.info("EfficientNet-B0 model loaded and cached successfully.")
 
     return model, classes
+
+
+def load_model():
+    """Thread-safe singleton loader for the trained EfficientNet-B0 model."""
+    if _load_model_cached.cache_info().currsize > 0:
+        return _load_model_cached()
+    with _MODEL_LOAD_LOCK:
+        return _load_model_cached()
+
+
+load_model.cache_info = _load_model_cached.cache_info
+load_model.cache_clear = _load_model_cached.cache_clear
 
 
 # --------------------------------------------------
@@ -249,11 +269,18 @@ def predict_skin_image(image_bytes: bytes):
     logger.info("predict_skin_image start (%d bytes)", len(image_bytes))
     try:
         with Image.open(BytesIO(image_bytes)) as image:
-            image = ImageOps.exif_transpose(image).convert("RGB")
-            input_tensor = transform(image).unsqueeze(0)
+            transposed = ImageOps.exif_transpose(image)
+            rgb = transposed if transposed.mode == "RGB" else transposed.convert("RGB")
+            input_tensor = transform(rgb).unsqueeze(0)
+            if rgb is not transposed and rgb is not image:
+                rgb.close()
+            if transposed is not image:
+                transposed.close()
 
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
         raise ValueError("Invalid or unsupported image file.") from exc
+    finally:
+        release_memory()
 
     model, classes = load_model()
     input_tensor = input_tensor.to(DEVICE)
@@ -267,7 +294,7 @@ def predict_skin_image(image_bytes: bytes):
     predicted_index = int(torch.argmax(probabilities).item())
     probs_list = [float(probabilities[i].item()) for i in range(len(classes))]
     del input_tensor, outputs, probabilities
-    gc.collect()
+    release_memory()
 
     with _TELEMETRY_LOCK:
         _INFERENCE_STATS["total_inferences"] += 1

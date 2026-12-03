@@ -1,6 +1,11 @@
+import asyncio
+import hashlib
 import logging
 import sys
+import threading
 import time
+from io import BytesIO
+from weakref import WeakKeyDictionary
 
 import os
 
@@ -26,8 +31,6 @@ from sqlalchemy.exc import IntegrityError
 
 from dotenv import load_dotenv
 
-from fastapi import File, UploadFile, HTTPException
-
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 
@@ -35,6 +38,11 @@ load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 import tempfile
 
 from .database import Base, engine, get_db, get_database_backend_info
+from .memory_utils import (
+    MAX_WORKING_IMAGE_DIM,
+    read_exif_oriented_size,
+    release_memory,
+)
 
 from .storage import (
     validate_storage_configuration,
@@ -117,6 +125,38 @@ app = FastAPI(
 app_logger = logging.getLogger("dermai.api")
 if not app_logger.handlers:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
+
+# Bounded concurrency for memory-intensive endpoints (prevents overlapping spikes >512 MB)
+_SEMAPHORE_MAP_LOCK = threading.Lock()
+_LOOP_HEAVY_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+_PREDICT_LOCKS_GUARD = threading.Lock()
+_PREDICT_KEY_LOCKS: dict[str, threading.Lock] = {}
+MODEL_VERSION_ID = "1.0.0-efficientnet_b0_best"
+
+
+def _get_heavy_semaphore() -> asyncio.Semaphore:
+    """Return a per-event-loop semaphore limiting simultaneous heavy image/AI pipelines to 1."""
+    loop = asyncio.get_running_loop()
+    with _SEMAPHORE_MAP_LOCK:
+        sem = _LOOP_HEAVY_SEMAPHORES.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(1)
+            _LOOP_HEAVY_SEMAPHORES[loop] = sem
+        return sem
+
+
+def _get_predict_key_lock(lock_key: str) -> threading.Lock:
+    """Return a per-prediction-key lock to serialize concurrent duplicate retries safely."""
+    with _PREDICT_LOCKS_GUARD:
+        if len(_PREDICT_KEY_LOCKS) > 512:
+            for k in list(_PREDICT_KEY_LOCKS.keys())[:256]:
+                if not _PREDICT_KEY_LOCKS[k].locked():
+                    _PREDICT_KEY_LOCKS.pop(k, None)
+        lock = _PREDICT_KEY_LOCKS.get(lock_key)
+        if lock is None:
+            lock = threading.Lock()
+            _PREDICT_KEY_LOCKS[lock_key] = lock
+        return lock
 
 # CORS middleware configuration
 
@@ -365,9 +405,7 @@ def process_and_save_image(raw_bytes: bytes, filename: str = "upload.jpg", targe
     processed_path = out_dir / processed_name
 
     try:
-        from io import BytesIO
-
-        # Verify actual image integrity (not just MIME type or extension)
+        # 1. Verify actual image integrity before reading EXIF metadata or decoding pixels
         with Image.open(BytesIO(raw_bytes)) as verify_im:
             detected_format = (verify_im.format or "").upper()
             if detected_format not in ALLOWED_PIL_FORMATS:
@@ -377,44 +415,89 @@ def process_and_save_image(raw_bytes: bytes, filename: str = "upload.jpg", targe
                 )
             verify_im.verify()
 
-        with Image.open(BytesIO(raw_bytes)) as im:
-            im = ImageOps.exif_transpose(im).convert("RGB")
-            w, h = im.size
-            if w < MIN_IMAGE_DIM or h < MIN_IMAGE_DIM:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Image resolution {w}x{h} is below minimum {MIN_IMAGE_DIM}x{MIN_IMAGE_DIM} pixels.",
-                )
-            if w > MAX_IMAGE_DIM or h > MAX_IMAGE_DIM:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Image resolution {w}x{h} exceeds maximum {MAX_IMAGE_DIM}x{MAX_IMAGE_DIM} pixels.",
-                )
+        with Image.open(BytesIO(raw_bytes)) as meta_im:
+            w, h, orientation = read_exif_oriented_size(meta_im)
 
-            im.save(original_path, quality=92, optimize=True)
-            # Ensure re-encoded original image stays strictly within the 10 MB storage bucket object limit
-            if original_path.stat().st_size > 10 * 1024 * 1024:
-                if orig_ext in {".jpg", ".jpeg", ".webp"}:
-                    for q in (86, 78, 70):
-                        im.save(original_path, quality=q, optimize=True)
+        if w < MIN_IMAGE_DIM or h < MIN_IMAGE_DIM:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Image resolution {w}x{h} is below minimum {MIN_IMAGE_DIM}x{MIN_IMAGE_DIM} pixels.",
+            )
+        if w > MAX_IMAGE_DIM or h > MAX_IMAGE_DIM:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Image resolution {w}x{h} exceeds maximum {MAX_IMAGE_DIM}x{MAX_IMAGE_DIM} pixels.",
+            )
+
+        ext_by_format = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".png"}
+        orig_ext = ext_by_format.get(detected_format, orig_ext)
+        original_name = f"{unique_id}_original{orig_ext}"
+        original_path = out_dir / original_name
+
+        # 2. Preserve original uploaded bytes directly when JPEG/PNG and no EXIF rotation is needed
+        #    (avoids costly full-res PNG optimize=True re-encoding & extra 12MP RGB buffers).
+        #    For WEBP (or rotated uploads), persist lossless PNG (<=10MB, JPEG fallback) so
+        #    private Supabase Storage (image/jpeg, image/png) accepts the stored artifact cleanly.
+        if orientation == 1 and detected_format in {"JPEG", "PNG"}:
+            original_path.write_bytes(raw_bytes)
+        else:
+            with Image.open(BytesIO(raw_bytes)) as rot_im:
+                transposed = ImageOps.exif_transpose(rot_im) if orientation != 1 else rot_im
+                if detected_format == "JPEG" and transposed.mode != "RGB":
+                    save_im = transposed.convert("RGB")
+                elif transposed.mode not in ("RGB", "RGBA"):
+                    save_im = transposed.convert("RGB")
+                else:
+                    save_im = transposed
+                target_save_fmt = "JPEG" if detected_format == "JPEG" else "PNG"
+                if target_save_fmt == "PNG":
+                    save_im.save(original_path, format="PNG", compress_level=2)
+                else:
+                    save_im.save(original_path, format="JPEG", quality=92)
+                if original_path.stat().st_size > 10 * 1024 * 1024:
+                    rgb_fallback = save_im if save_im.mode == "RGB" else save_im.convert("RGB")
+                    original_name = f"{unique_id}_original.jpg"
+                    original_path.unlink(missing_ok=True)
+                    original_path = out_dir / original_name
+                    for q in (92, 86, 78, 70):
+                        rgb_fallback.save(original_path, format="JPEG", quality=q)
                         if original_path.stat().st_size <= 10 * 1024 * 1024:
                             break
-                if original_path.stat().st_size > 10 * 1024 * 1024:
-                    raise HTTPException(
-                        status_code=413,
-                        detail="Processed image exceeds the 10 MB storage object limit. Please upload a more compressed image.",
-                    )
+                    if rgb_fallback is not save_im:
+                        rgb_fallback.close()
+                    if original_path.stat().st_size > 10 * 1024 * 1024:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="Processed image exceeds the 10 MB storage object limit. Please upload a more compressed image.",
+                        )
+                if save_im is not transposed:
+                    save_im.close()
+                if transposed is not rot_im:
+                    transposed.close()
 
-            # Thumbnail resize keeping aspect ratio
-            im_copy = im.copy()
-            im_copy.thumbnail((224, 224), Image.Resampling.LANCZOS)
+        # 3. Generate 224x224 preprocessed thumbnail using bounded draft + in-place resize (no .copy())
+        with Image.open(BytesIO(raw_bytes)) as im:
+            if detected_format == "JPEG" and max(w, h) > 512:
+                try:
+                    im.draft("RGB", (512, 512))
+                except Exception:
+                    pass
+            transposed = ImageOps.exif_transpose(im) if orientation != 1 else im
+            rgb_im = transposed if transposed.mode == "RGB" else transposed.convert("RGB")
+            if rgb_im is transposed:
+                rgb_im.load()
+            rgb_im.thumbnail((224, 224), Image.Resampling.LANCZOS)
 
-            # Centered padding on 224x224 white canvas
             canvas = Image.new("RGB", (224, 224), "white")
-            paste_x = (224 - im_copy.width) // 2
-            paste_y = (224 - im_copy.height) // 2
-            canvas.paste(im_copy, (paste_x, paste_y))
-            canvas.save(processed_path, format="PNG")
+            paste_x = (224 - rgb_im.width) // 2
+            paste_y = (224 - rgb_im.height) // 2
+            canvas.paste(rgb_im, (paste_x, paste_y))
+            canvas.save(processed_path, format="PNG", compress_level=3)
+            canvas.close()
+            if rgb_im is not transposed:
+                rgb_im.close()
+            if transposed is not im:
+                transposed.close()
 
     except HTTPException:
         for fp in (original_path, processed_path):
@@ -426,6 +509,8 @@ def process_and_save_image(raw_bytes: bytes, filename: str = "upload.jpg", targe
             if fp.exists():
                 fp.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=f"The uploaded file is not a valid image: {e}")
+    finally:
+        release_memory()
 
     return original_name, processed_name
 
@@ -463,13 +548,16 @@ def process_case_image(raw_bytes: bytes, filename: str = "upload.jpg") -> dict:
     backend = get_storage_backend()
     if backend == "local":
         original_name, processed_name = process_and_save_image(raw_bytes, filename, target_dir=UPLOAD_DIR)
+        raw_bytes = b""
         orig_path = UPLOAD_DIR / original_name
         iqa_result = assess_image_quality(orig_path)
+        release_memory()
         loc_result = detect_lesion(
             orig_path,
             output_dir=UPLOAD_DIR,
             base_filename=Path(original_name).stem,
         )
+        release_memory()
         return {
             "original_name": original_name,
             "processed_name": processed_name,
@@ -482,15 +570,18 @@ def process_case_image(raw_bytes: bytes, filename: str = "upload.jpg") -> dict:
     with tempfile.TemporaryDirectory(prefix="dermai_proc_") as tmp_dir_str:
         work_dir = Path(tmp_dir_str)
         original_name, processed_name = process_and_save_image(raw_bytes, filename, target_dir=work_dir)
+        raw_bytes = b""
         orig_path = work_dir / original_name
         proc_path = work_dir / processed_name
 
         iqa_result = assess_image_quality(orig_path)
+        release_memory()
         loc_result = detect_lesion(
             orig_path,
             output_dir=work_dir,
             base_filename=Path(original_name).stem,
         )
+        release_memory()
 
         artifacts_to_upload: list[tuple[Path, str]] = [
             (orig_path, original_name),
@@ -509,6 +600,8 @@ def process_case_image(raw_bytes: bytes, filename: str = "upload.jpg") -> dict:
             if uploaded_keys:
                 delete_stored_files(uploaded_keys, UPLOAD_DIR)
             raise
+        finally:
+            release_memory()
 
     return {
         "original_name": original_name,
@@ -1273,6 +1366,10 @@ def get_case_prediction(
 
             "model_name": prediction.model_name,
 
+            "model_version": prediction.model_version or MODEL_VERSION_ID,
+
+            "image_version": prediction.image_version,
+
             "predicted_class": prediction.predicted_class,
 
             "confidence": prediction.confidence,
@@ -1385,10 +1482,15 @@ async def upload_image(
 
 
 
-    raw = await image.read()
-    app_logger.info("POST /cases/%s/image start: bytes=%d content_type=%s", case_id, len(raw), image.content_type)
+    async with _get_heavy_semaphore():
+        raw = await image.read()
+        if not raw or len(raw) > 10 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="Image must be non-empty and at most 10 MB")
+        app_logger.info("POST /cases/%s/image start: bytes=%d content_type=%s", case_id, len(raw), image.content_type)
 
-    img_info = process_case_image(raw, image.filename or "upload.jpg")
+        img_info = process_case_image(raw, image.filename or "upload.jpg")
+        del raw
+        release_memory()
     app_logger.info(
         "POST /cases/%s/image processed: quality=%s loc=%s",
         case_id,
@@ -2687,6 +2789,40 @@ def admin_get_storage(
 
 
 
+def _prediction_response_from_row(record: Prediction, case: Case, deduplicated: bool = False) -> dict:
+    probs = dict(record.class_probabilities or {})
+    top_predictions = [
+        {"class": cls_name, "probability": prob}
+        for cls_name, prob in sorted(probs.items(), key=lambda kv: kv[1], reverse=True)[:3]
+    ]
+    payload = {
+        "model": record.model_name,
+        "model_version": record.model_version or MODEL_VERSION_ID,
+        "image_version": record.image_version,
+        "predicted_class": record.predicted_class,
+        "confidence": record.confidence,
+        "class_probabilities": probs,
+        "top_predictions": top_predictions,
+        "device": "cpu",
+        "research_notice": (
+            "Experimental research prediction only. "
+            "Not intended for clinical diagnosis."
+        ),
+        "prediction_id": record.id,
+        "case_id": case.id,
+        "created_at": record.created_at.isoformat(),
+        "deduplicated": deduplicated,
+    }
+    if case.image_quality_status == "poor":
+        payload["quality_warning"] = (
+            "Notice: The uploaded image was assessed as having poor visual quality (e.g., blur, poor exposure, or low contrast). "
+            "Predictions should be interpreted with extreme caution. A clearer photo is recommended."
+        )
+        if case.image_quality_details:
+            payload["quality_details"] = case.image_quality_details
+    return payload
+
+
 @app.post("/predict")
 
 async def predict_image(
@@ -2694,6 +2830,12 @@ async def predict_image(
     image: UploadFile = File(...),
 
     case_id: int = Form(...),
+
+    idempotency_key: str | None = Form(None),
+
+    force_reanalyze: bool = Form(False),
+
+    request: Request = None,
 
     user: User = Depends(current_user),
 
@@ -2725,36 +2867,7 @@ async def predict_image(
 
 
 
-    raw_bytes = await image.read()
-
-
-
-    if not raw_bytes:
-
-        raise HTTPException(
-
-            status_code=400,
-
-            detail="Uploaded image is empty.",
-
-        )
-
-
-
-    if len(raw_bytes) > 10 * 1024 * 1024:
-
-        raise HTTPException(
-
-            status_code=400,
-
-            detail="Image size must not exceed 10 MB.",
-
-        )
-
-
-
-    # Verify that this case belongs to the logged-in user
-
+    # Verify that this case belongs to the logged-in user before heavy reads/inference
     case = db.query(Case).filter(
 
         Case.id == case_id,
@@ -2775,122 +2888,169 @@ async def predict_image(
 
         )
 
+    header_idem = request.headers.get("X-Idempotency-Key") if request else None
+    raw_idem = (idempotency_key or header_idem or "").strip()
+    clean_idem = raw_idem[:128] if raw_idem else None
 
+    async with _get_heavy_semaphore():
+        raw_bytes = await image.read()
 
-    try:
-        from .ai_model import predict_skin_image
-
-        app_logger.info(
-            "POST /predict start: case_id=%s bytes=%d content_type=%s",
-            case_id,
-            len(raw_bytes),
-            image.content_type,
-        )
-        result = predict_skin_image(raw_bytes)
-
-
-
-        prediction_record = Prediction(
-
-            case_id=case.id,
-
-            user_id=user.id,
-
-            model_name=result["model"],
-
-            predicted_class=result["predicted_class"],
-
-            confidence=result["confidence"],
-
-            class_probabilities=result["class_probabilities"],
-
-        )
-
-
-
-        db.add(prediction_record)
-
-        db.commit()
-
-        db.refresh(prediction_record)
-        app_logger.info(
-            "POST /predict persisted: case_id=%s prediction_id=%s class=%s",
-            case.id,
-            prediction_record.id,
-            result["predicted_class"],
-        )
-
-
-
-        result["prediction_id"] = prediction_record.id
-
-        result["case_id"] = case.id
-
-        result["created_at"] = prediction_record.created_at.isoformat()
-
-        create_notification(
-            db,
-            user_id=user.id,
-            case_id=case.id,
-            event_type="analysis_completed",
-            title=f"AI Analysis Completed (Case #{case.id})",
-            message=f"Research classification completed ({result['predicted_class']}, model {result.get('model_version', result['model'])}).",
-        )
-
-        # Quality advisory if image quality was assessed as poor
-        if case.image_quality_status == "poor":
-            result["quality_warning"] = (
-                "Notice: The uploaded image was assessed as having poor visual quality (e.g., blur, poor exposure, or low contrast). "
-                "Predictions should be interpreted with extreme caution. A clearer photo is recommended."
+        if not raw_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded image is empty.",
             )
-            if case.image_quality_details:
-                result["quality_details"] = case.image_quality_details
 
+        if len(raw_bytes) > 10 * 1024 * 1024:
+            raise HTTPException(
+                status_code=400,
+                detail="Image size must not exceed 10 MB.",
+            )
 
-
-        return result
-
-
-
-    except ValueError as exc:
-
-        db.rollback()
-
-        raise HTTPException(
-
-            status_code=400,
-
-            detail=str(exc),
-
+        image_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        upload_label = Path(image.filename or "upload").name[:64]
+        image_version = f"{case.image_filename or 'direct'}:{upload_label}:{image_sha256[:16]}"
+        model_ver = MODEL_VERSION_ID
+        lock_key = (
+            f"idem:{case.id}:{image_version}:{model_ver}:{clean_idem}"
+            if clean_idem
+            else f"ver:{case.id}:{image_version}:{model_ver}"
         )
 
+        with _get_predict_key_lock(lock_key):
+            try:
+                if not force_reanalyze:
+                    existing_pred = None
+                    if clean_idem:
+                        existing_pred = (
+                            db.query(Prediction)
+                            .filter(
+                                Prediction.case_id == case.id,
+                                Prediction.idempotency_key == clean_idem,
+                                Prediction.image_version == image_version,
+                                Prediction.model_version == model_ver,
+                            )
+                            .order_by(Prediction.id.desc())
+                            .first()
+                        )
+                    if existing_pred is None:
+                        existing_pred = (
+                            db.query(Prediction)
+                            .filter(
+                                Prediction.case_id == case.id,
+                                Prediction.image_version == image_version,
+                                Prediction.model_version == model_ver,
+                            )
+                            .order_by(Prediction.id.desc())
+                            .first()
+                        )
+                    if existing_pred is not None:
+                        app_logger.info(
+                            "POST /predict idempotent cache hit: case_id=%s prediction_id=%s",
+                            case.id,
+                            existing_pred.id,
+                        )
+                        return _prediction_response_from_row(existing_pred, case, deduplicated=True)
 
+                from .ai_model import MODEL_VERSION, predict_skin_image
 
-    except FileNotFoundError:
+                app_logger.info(
+                    "POST /predict start: case_id=%s bytes=%d content_type=%s",
+                    case_id,
+                    len(raw_bytes),
+                    image.content_type,
+                )
+                result = predict_skin_image(raw_bytes)
+                del raw_bytes
+                release_memory()
 
-        db.rollback()
+                active_model_ver = result.get("model_version") or MODEL_VERSION
+                prediction_record = Prediction(
+                    case_id=case.id,
+                    user_id=user.id,
+                    model_name=result["model"],
+                    model_version=active_model_ver,
+                    image_version=image_version,
+                    idempotency_key=None if force_reanalyze else clean_idem,
+                    predicted_class=result["predicted_class"],
+                    confidence=result["confidence"],
+                    class_probabilities=result["class_probabilities"],
+                )
 
-        raise HTTPException(
+                try:
+                    db.add(prediction_record)
+                    db.commit()
+                    db.refresh(prediction_record)
+                except IntegrityError:
+                    db.rollback()
+                    if clean_idem and not force_reanalyze:
+                        raced = (
+                            db.query(Prediction)
+                            .filter(
+                                Prediction.case_id == case.id,
+                                Prediction.idempotency_key == clean_idem,
+                                Prediction.image_version == image_version,
+                                Prediction.model_version == active_model_ver,
+                            )
+                            .first()
+                        )
+                        if raced is not None:
+                            return _prediction_response_from_row(raced, case, deduplicated=True)
+                    raise
 
-            status_code=503,
+                app_logger.info(
+                    "POST /predict persisted: case_id=%s prediction_id=%s class=%s",
+                    case.id,
+                    prediction_record.id,
+                    result["predicted_class"],
+                )
 
-            detail="AI model checkpoint is unavailable.",
+                result["prediction_id"] = prediction_record.id
+                result["case_id"] = case.id
+                result["image_version"] = image_version
+                result["created_at"] = prediction_record.created_at.isoformat()
+                result["deduplicated"] = False
 
-        )
+                create_notification(
+                    db,
+                    user_id=user.id,
+                    case_id=case.id,
+                    event_type="analysis_completed",
+                    title=f"AI Analysis Completed (Case #{case.id})",
+                    message=f"Research classification completed ({result['predicted_class']}, model {result.get('model_version', result['model'])}).",
+                )
 
+                # Quality advisory if image quality was assessed as poor
+                if case.image_quality_status == "poor":
+                    result["quality_warning"] = (
+                        "Notice: The uploaded image was assessed as having poor visual quality (e.g., blur, poor exposure, or low contrast). "
+                        "Predictions should be interpreted with extreme caution. A clearer photo is recommended."
+                    )
+                    if case.image_quality_details:
+                        result["quality_details"] = case.image_quality_details
 
+                return result
 
-    except Exception as exc:
+            except ValueError as exc:
+                db.rollback()
+                raise HTTPException(
+                    status_code=400,
+                    detail=str(exc),
+                )
 
-        db.rollback()
+            except FileNotFoundError:
+                db.rollback()
+                raise HTTPException(
+                    status_code=503,
+                    detail="AI model checkpoint is unavailable.",
+                )
 
-        raise HTTPException(
-
-            status_code=500,
-
-            detail=f"Prediction failed: {str(exc)}",
-
-        )
+            except Exception as exc:
+                db.rollback()
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Prediction failed: {str(exc)}",
+                )
 
 
 
@@ -2908,7 +3068,7 @@ async def gradcam_prediction(
 
 ):
 
-    allowed_types = {"image/jpeg", "image/png"}
+    allowed_types = {"image/jpeg", "image/png", "image/webp"}
 
 
 
@@ -2918,59 +3078,57 @@ async def gradcam_prediction(
 
             status_code=415,
 
-            detail="Only JPEG and PNG images are supported.",
+            detail="Only JPEG, PNG, and WEBP images are supported.",
 
         )
 
+    async with _get_heavy_semaphore():
+        image_bytes = await file.read()
 
+        if not image_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded image is empty.",
+            )
 
-    image_bytes = await file.read()
+        if len(image_bytes) > 10 * 1024 * 1024:
+            raise HTTPException(
+                status_code=413,
+                detail="Image exceeds 10 MB.",
+            )
 
+        try:
+            with Image.open(BytesIO(image_bytes)) as verify_im:
+                detected_fmt = str(verify_im.format or "").upper()
+                if detected_fmt not in ALLOWED_PIL_FORMATS:
+                    raise HTTPException(
+                        status_code=415,
+                        detail=f"Unsupported image content format '{detected_fmt}'. Only JPEG, PNG, and WEBP images are supported.",
+                    )
+                verify_im.verify()
 
+            from .gradcam import generate_gradcam
 
-    if not image_bytes:
+            app_logger.info("POST /ai/gradcam start: bytes=%d content_type=%s", len(image_bytes), file.content_type)
+            result = generate_gradcam(image_bytes)
+            app_logger.info("POST /ai/gradcam complete: class=%s", result.get("predicted_class"))
+            return result
 
-        raise HTTPException(
-
-            status_code=400,
-
-            detail="Uploaded image is empty.",
-
-        )
-
-
-
-    if len(image_bytes) > 10 * 1024 * 1024:
-
-        raise HTTPException(
-
-            status_code=413,
-
-            detail="Image exceeds 10 MB.",
-
-        )
-
-
-
-    try:
-        from .gradcam import generate_gradcam
-
-        app_logger.info("POST /ai/gradcam start: bytes=%d content_type=%s", len(image_bytes), file.content_type)
-        result = generate_gradcam(image_bytes)
-        app_logger.info("POST /ai/gradcam complete: class=%s", result.get("predicted_class"))
-        return result
-
-
-
-    except ValueError as exc:
-
-        raise HTTPException(
-
-            status_code=400,
-
-            detail=str(exc),
-
-        )
+        except HTTPException:
+            raise
+        except (ValueError, UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid or corrupted image file: {exc}",
+            )
+        except FileNotFoundError:
+            raise HTTPException(
+                status_code=503,
+                detail="AI model checkpoint is unavailable.",
+            )
+        finally:
+            image_bytes = b""
+            release_memory()
 
 
 # ---- Protected Uploaded Images ----
@@ -3112,6 +3270,8 @@ def list_case_predictions(
                 "prediction_id": p.id,
                 "case_id": p.case_id,
                 "model_name": p.model_name,
+                "model_version": p.model_version or MODEL_VERSION_ID,
+                "image_version": p.image_version,
                 "predicted_class": p.predicted_class,
                 "confidence": p.confidence,
                 "class_probabilities": p.class_probabilities,
@@ -3182,7 +3342,8 @@ def export_case_report(
             {
                 "prediction_id": latest_pred.id,
                 "model_name": latest_pred.model_name,
-                "model_version": "1.0.0-efficientnet_b0_best",
+                "model_version": latest_pred.model_version or MODEL_VERSION_ID,
+                "image_version": latest_pred.image_version,
                 "predicted_class": latest_pred.predicted_class,
                 "confidence": latest_pred.confidence,
                 "class_probabilities": latest_pred.class_probabilities,

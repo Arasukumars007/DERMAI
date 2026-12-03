@@ -19,6 +19,8 @@ import numpy as np
 from PIL import Image, ImageOps, UnidentifiedImageError
 import scipy.ndimage as ndi
 
+from .memory_utils import open_bounded_rgb, release_memory
+
 
 # -------------------------------------------------------------------------
 # Candidate Heuristic Thresholds (Experimental - Research Prototype Only)
@@ -80,21 +82,27 @@ def _load_image(image_input: Union[str, Path, bytes, Image.Image]) -> tuple[Imag
         return None, meta
 
     try:
-        # Verify integrity with Pillow
+        # Verify integrity with Pillow cleanly before bounded working decode
         with Image.open(BytesIO(raw_bytes)) as probe:
             detected_format = probe.format or meta["format"]
             meta["format"] = str(detected_format).upper()
             probe.verify()
 
-        # Open and transpose EXIF
-        with Image.open(BytesIO(raw_bytes)) as actual:
-            actual = ImageOps.exif_transpose(actual)
-            img = actual.convert("RGB")
-            meta["original_width"], meta["original_height"] = img.size
-            meta["is_valid"] = True
-            return img, meta
+        # Decode directly bounded to EVALUATION_MAX_DIM without copying full-res pixels
+        img, orig_w, orig_h, fmt = open_bounded_rgb(
+            raw_bytes,
+            max_dim=EVALUATION_MAX_DIM,
+            draft_target=EVALUATION_MAX_DIM * 2,
+            resampling=Image.Resampling.LANCZOS,
+        )
+        del raw_bytes
+        if fmt and fmt != "UNKNOWN":
+            meta["format"] = fmt
+        meta["original_width"], meta["original_height"] = orig_w, orig_h
+        meta["is_valid"] = True
+        return img, meta
 
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError, ValueError) as exc:
         meta["error"] = f"Image integrity or decoding error: {exc}"
         return None, meta
 
@@ -152,14 +160,16 @@ def assess_image_quality(image_input: Union[str, Path, bytes, Image.Image]) -> d
         is_poor = True
 
     # 2. Standardize dimension for reproducible metric calculation
-    # Standardizing to max EVALUATION_MAX_DIM removes megapixel bias from Laplacian variance
-    img_eval = img.copy()
-    if max(orig_w, orig_h) > EVALUATION_MAX_DIM:
+    # _load_image already returns an image bounded to <= EVALUATION_MAX_DIM without full-res copies
+    img_eval = img
+    if max(img_eval.size) > EVALUATION_MAX_DIM:
         img_eval.thumbnail((EVALUATION_MAX_DIM, EVALUATION_MAX_DIM), Image.Resampling.LANCZOS)
 
     # Convert to grayscale luminance array
     gray_img = img_eval.convert("L")
-    gray_arr = np.array(gray_img, dtype=np.float64)
+    img_eval.close()
+    gray_arr = np.array(gray_img, dtype=np.float32)
+    gray_img.close()
 
     # 3. Blur Assessment (Laplacian Variance)
     # Using 3x3 discrete Laplace operator: [[0, 1, 0], [1, -4, 1], [0, 1, 0]]
@@ -198,6 +208,9 @@ def assess_image_quality(image_input: Union[str, Path, bytes, Image.Image]) -> d
 
     # 5. Contrast Assessment
     contrast_score = float(np.std(gray_arr))
+    del gray_arr
+    del laplacian_matrix
+    release_memory()
     if contrast_score < CONTRAST_MIN_SEVERE:
         warnings.append(f"Extremely low contrast detected (std: {contrast_score:.1f} < {CONTRAST_MIN_SEVERE}). Lesion boundaries may be indistinct.")
         is_poor = True

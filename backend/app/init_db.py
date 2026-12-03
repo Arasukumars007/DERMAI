@@ -72,6 +72,24 @@ def run_migrations_and_seed():
                     conn.execute(text("ALTER TABLE cases ADD COLUMN localization_failure_reason TEXT"))
                     conn.commit()
 
+                pred_cols = [row[1] for row in conn.execute(text("PRAGMA table_info(predictions)")).fetchall()]
+                if "model_version" not in pred_cols:
+                    conn.execute(text("ALTER TABLE predictions ADD COLUMN model_version VARCHAR(100)"))
+                    conn.commit()
+                if "image_version" not in pred_cols:
+                    conn.execute(text("ALTER TABLE predictions ADD COLUMN image_version VARCHAR(255)"))
+                    conn.commit()
+                if "idempotency_key" not in pred_cols:
+                    conn.execute(text("ALTER TABLE predictions ADD COLUMN idempotency_key VARCHAR(128)"))
+                    conn.commit()
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_predictions_idempotency_key ON predictions (idempotency_key)"))
+                conn.execute(text("DROP INDEX IF EXISTS ux_predictions_case_idempotency"))
+                conn.execute(text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ux_predictions_case_idempotency "
+                    "ON predictions (case_id, image_version, model_version, idempotency_key) WHERE idempotency_key IS NOT NULL"
+                ))
+                conn.commit()
+
                 conn.execute(text("UPDATE users SET role = 'patient' WHERE role = 'user'"))
                 conn.commit()
         except Exception as e:
@@ -99,6 +117,17 @@ def run_migrations_and_seed():
                 conn.execute(text("ALTER TABLE cases ADD COLUMN IF NOT EXISTS mask_filename VARCHAR(255)"))
                 conn.execute(text("ALTER TABLE cases ADD COLUMN IF NOT EXISTS overlay_filename VARCHAR(255)"))
                 conn.execute(text("ALTER TABLE cases ADD COLUMN IF NOT EXISTS roi_filename VARCHAR(255)"))
+
+                # Predictions table idempotent retry/version metadata (preserves existing rows)
+                conn.execute(text("ALTER TABLE predictions ADD COLUMN IF NOT EXISTS model_version VARCHAR(100)"))
+                conn.execute(text("ALTER TABLE predictions ADD COLUMN IF NOT EXISTS image_version VARCHAR(255)"))
+                conn.execute(text("ALTER TABLE predictions ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128)"))
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_predictions_idempotency_key ON predictions (idempotency_key)"))
+                conn.execute(text("DROP INDEX IF EXISTS ux_predictions_case_idempotency"))
+                conn.execute(text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ux_predictions_case_idempotency "
+                    "ON predictions (case_id, image_version, model_version, idempotency_key) WHERE idempotency_key IS NOT NULL"
+                ))
 
                 conn.execute(text("UPDATE users SET role = 'patient' WHERE role = 'user'"))
                 conn.commit()

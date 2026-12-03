@@ -9,7 +9,7 @@ import { casesApi, aiApi } from '../api';
 import DashboardLayout from './DashboardLayout';
 import CaseDetailModal from '../components/CaseDetailModal';
 
-const ACCEPTED_TYPES = ['image/jpeg', 'image/png'];
+const ACCEPTED_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MB
 const CLASS_NAMES = {
   ACK: 'Actinic Keratosis',
@@ -20,10 +20,25 @@ const CLASS_NAMES = {
   SEK: 'Seborrheic Keratosis',
 };
 
+const STAGE_LABELS = {
+  creating: 'Step 1/5: Creating case record...',
+  uploading: 'Step 2/5: Uploading original skin photograph...',
+  preprocessing: 'Step 3/5: Running image quality assessment & lesion localization...',
+  model_init: 'Step 4/5: Initializing EfficientNet-B0 model & running prediction...',
+  model_cold: 'Step 4/5: Warming EfficientNet-B0 model (cold start may take 15–45s) & running prediction...',
+  gradcam: 'Step 5/5: Generating Grad-CAM explainability heatmap...',
+};
+
+function sanitizeUiError(err, fallback) {
+  const raw = err?.message || '';
+  if (!raw || raw.trim().startsWith('<')) return fallback;
+  return raw;
+}
+
 function validateImageFile(file) {
   if (!file) return 'No image file was provided.';
   if (!ACCEPTED_TYPES.includes(file.type)) {
-    return 'Unsupported format. Please upload a JPG, JPEG, or PNG image.';
+    return 'Unsupported format. Please upload a JPG, JPEG, PNG, or WEBP image.';
   }
   if (file.size > MAX_FILE_SIZE) {
     return `File size is ${(file.size / (1024 * 1024)).toFixed(1)} MB. Maximum allowed size is 10 MB.`;
@@ -33,6 +48,7 @@ function validateImageFile(file) {
 
 export default function NewAnalysisPage() {
   const [step, setStep] = useState('form'); // 'form' | 'uploading' | 'done' | 'error'
+  const [analysisStage, setAnalysisStage] = useState('');
   const [title, setTitle] = useState('');
   const [notes, setNotes] = useState('');
   const [file, setFile] = useState(null);
@@ -44,26 +60,73 @@ export default function NewAnalysisPage() {
   const [predictionError, setPredictionError] = useState('');
   const [gradcam, setGradcam] = useState(null);
   const [gradcamError, setGradcamError] = useState('');
+  const [idempotencyKey, setIdempotencyKey] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [fieldErrors, setFieldErrors] = useState({});
   const [selectedCaseModal, setSelectedCaseModal] = useState(null);
   const [retryingAi, setRetryingAi] = useState(false);
+  const [retryingGradcam, setRetryingGradcam] = useState(false);
 
-  const runPredictionAndGradcam = async (targetFile, targetCaseId) => {
+  const runGradcamOnly = async (targetFile) => {
+    setGradcamError('');
+    setAnalysisStage('gradcam');
+    try {
+      const gradcamResult = await aiApi.gradcam(targetFile);
+      if (!gradcamResult?.gradcam_image) {
+        throw new Error('The API did not return a Grad-CAM image.');
+      }
+      setGradcam(gradcamResult);
+      return true;
+    } catch (err) {
+      console.error('[DermAI] POST /ai/gradcam failed:', err);
+      setGradcamError(sanitizeUiError(err, 'Grad-CAM visualization could not be completed. Please retry.'));
+      return false;
+    }
+  };
+
+  const runPredictionAndGradcam = async (
+    targetFile,
+    targetCaseId,
+    {
+      idemKey = idempotencyKey,
+      forceReanalyze = false,
+      skipPredictIfPresent = false,
+      existingPrediction = prediction,
+    } = {}
+  ) => {
     setPredictionError('');
     setGradcamError('');
-    let predictSucceeded = false;
+    let predictSucceeded = Boolean(existingPrediction) && skipPredictIfPresent && !forceReanalyze;
     let skipGradcamDueToServerOutage = false;
 
-    try {
-      const result = await aiApi.predict(targetFile, targetCaseId);
-      setPrediction(result);
-      predictSucceeded = true;
-    } catch (predictionErr) {
-      console.error('[DermAI] POST /predict failed:', predictionErr);
-      setPredictionError(predictionErr.message || 'AI prediction failed.');
-      if (!predictionErr.status || predictionErr.status >= 500) {
-        skipGradcamDueToServerOutage = true;
+    if (!predictSucceeded) {
+      let isWarm = true;
+      try {
+        const health = await aiApi.health();
+        isWarm = Boolean(health?.model_loaded);
+      } catch {
+        isWarm = false;
+      }
+      setAnalysisStage(isWarm ? 'model_init' : 'model_cold');
+
+      try {
+        const result = await aiApi.predict(targetFile, targetCaseId, {
+          idempotencyKey: idemKey,
+          forceReanalyze,
+        });
+        setPrediction(result);
+        predictSucceeded = true;
+      } catch (predictionErr) {
+        console.error('[DermAI] POST /predict failed:', predictionErr);
+        setPredictionError(
+          sanitizeUiError(
+            predictionErr,
+            'AI prediction could not be completed right now. Your case was preserved; please retry.'
+          )
+        );
+        if (!predictionErr.status || predictionErr.status >= 500) {
+          skipGradcamDueToServerOutage = true;
+        }
       }
     }
 
@@ -75,23 +138,46 @@ export default function NewAnalysisPage() {
       return;
     }
 
-    try {
-      const gradcamResult = await aiApi.gradcam(targetFile);
-      if (!gradcamResult?.gradcam_image) {
-        throw new Error('The API did not return a Grad-CAM image.');
-      }
-      setGradcam(gradcamResult);
-    } catch (err) {
-      console.error('[DermAI] POST /ai/gradcam failed:', err);
-      setGradcamError(err.message || 'Grad-CAM visualization failed.');
-    }
+    setProgress(90);
+    await runGradcamOnly(targetFile);
   };
 
   const handleRetryAi = async () => {
-    if (!file || !createdCase?.id || retryingAi) return;
+    if (!file || !createdCase?.id || retryingAi || retryingGradcam) return;
     setRetryingAi(true);
     try {
-      await runPredictionAndGradcam(file, createdCase.id);
+      await runPredictionAndGradcam(file, createdCase.id, {
+        idemKey: idempotencyKey,
+        forceReanalyze: false,
+        skipPredictIfPresent: true,
+        existingPrediction: prediction,
+      });
+    } finally {
+      setRetryingAi(false);
+    }
+  };
+
+  const handleRetryGradcam = async () => {
+    if (!file || retryingGradcam || retryingAi) return;
+    setRetryingGradcam(true);
+    try {
+      await runGradcamOnly(file);
+    } finally {
+      setRetryingGradcam(false);
+    }
+  };
+
+  const handleReanalyze = async () => {
+    if (!file || !createdCase?.id || retryingAi || retryingGradcam) return;
+    setRetryingAi(true);
+    try {
+      const nextKey = `reanalyze-${createdCase.id}-${Date.now()}`;
+      setIdempotencyKey(nextKey);
+      await runPredictionAndGradcam(file, createdCase.id, {
+        idemKey: nextKey,
+        forceReanalyze: true,
+        skipPredictIfPresent: false,
+      });
     } finally {
       setRetryingAi(false);
     }
@@ -158,23 +244,24 @@ export default function NewAnalysisPage() {
     if (!validateForm()) return;
 
     setStep('uploading');
+    setAnalysisStage('creating');
     setErrorMsg('');
     setPrediction(null);
     setPredictionError('');
     setGradcam(null);
     setGradcamError('');
-    setProgress(10);
+    setIdempotencyKey('');
+    setProgress(15);
 
     try {
       // Step 1: Create case record
-      setProgress(25);
-
       const newCase = await casesApi.create({
         title: title.trim(),
         notes: notes.trim(),
       });
 
-      // Step 2: Upload and preprocess image
+      // Step 2: Upload, IQA & lesion localization
+      setAnalysisStage('preprocessing');
       setProgress(45);
 
       const processedCase = await casesApi.uploadImage(
@@ -183,42 +270,55 @@ export default function NewAnalysisPage() {
       );
 
       setCreatedCase(processedCase);
+      const stableAttemptKey = `case-${newCase.id}-${processedCase.image_filename || 'img'}`;
+      setIdempotencyKey(stableAttemptKey);
       setProgress(70);
 
       // Step 3 & Step 4: Run EfficientNet-B0 prediction and Grad-CAM
-      await runPredictionAndGradcam(file, newCase.id);
+      await runPredictionAndGradcam(file, newCase.id, {
+        idemKey: stableAttemptKey,
+        forceReanalyze: false,
+        skipPredictIfPresent: false,
+        existingPrediction: null,
+      });
 
       setProgress(100);
+      setAnalysisStage('');
       setStep('done');
 
     } catch (err) {
       console.error('[DermAI] Case creation or image upload failed:', err);
       setErrorMsg(
-        err.message ||
-        'Image upload or preprocessing failed. Please verify the file.'
+        sanitizeUiError(
+          err,
+          'Image upload or preprocessing failed. Please verify the file and try again.'
+        )
       );
+      setAnalysisStage('');
       setStep('error');
     }
   };
   const resetForm = () => {
     setStep('form');
+    setAnalysisStage('');
     setTitle('');
     setNotes('');
     setFile(null);
     setPreview('');
     setProgress(0);
     setCreatedCase(null);
-    setErrorMsg('');
-    setFieldErrors({});
     setPrediction(null);
     setPredictionError('');
     setGradcam(null);
     setGradcamError('');
+    setIdempotencyKey('');
+    setErrorMsg('');
+    setFieldErrors({});
     setSelectedCaseModal(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
-  // ---- Successful Preprocessing View ----
+  // ---- Analysis Result / Completion View ----
   if (step === 'done' && createdCase) {
     const rawUrl = createdCase.image_filename ? casesApi.getImageUrl(createdCase.image_filename) : null;
     const prepUrl = createdCase.processed_filename ? casesApi.getImageUrl(createdCase.processed_filename) : null;
@@ -229,24 +329,46 @@ export default function NewAnalysisPage() {
       ? (() => { try { return JSON.parse(createdCase.image_quality_details); } catch (e) { return null; } })()
       : createdCase.image_quality_details;
 
+    const predictionDone = Boolean(prediction);
+    const fullAiCompleted = Boolean(prediction && gradcam);
+    const pageTitle = fullAiCompleted
+      ? 'New Analysis — AI Analysis Completed'
+      : predictionDone
+      ? 'New Analysis — Prediction Completed (Grad-CAM Pending)'
+      : 'New Analysis — Case Uploaded (AI Prediction Pending)';
+    const bannerHeading = fullAiCompleted
+      ? 'AI Analysis Completed!'
+      : predictionDone
+      ? 'Case Preprocessed & AI Prediction Completed'
+      : 'Case Saved — AI Prediction Pending';
+    const bannerSubtext = fullAiCompleted
+      ? 'Your skin image has been preprocessed, analyzed by EfficientNet-B0, and visualized with Grad-CAM.'
+      : predictionDone
+      ? 'Prediction succeeded and was saved. Grad-CAM visualization can be retried independently below.'
+      : 'Your case and preprocessed image are safely stored, but AI prediction failed. Retry prediction below without re-uploading.';
+
     return (
-      <DashboardLayout title="New Analysis — AI Analysis Completed">
+      <DashboardLayout title={pageTitle}>
         <div style={{ maxWidth: 840, margin: '0 auto', padding: 'var(--space-6) 0' }}>
           {/* Header Banner */}
           <div style={{ textAlign: 'center', marginBottom: 'var(--space-8)' }}>
             <div style={{
               width: 64, height: 64, borderRadius: '50%',
-              background: '#dcfce7', color: '#166534',
+              background: predictionDone ? '#dcfce7' : '#fef3c7',
+              color: predictionDone ? '#166534' : '#b45309',
               display: 'flex', alignItems: 'center', justifyContent: 'center',
-              margin: '0 auto var(--space-4)', boxShadow: '0 0 20px rgba(16, 185, 129, 0.25)'
+              margin: '0 auto var(--space-4)',
+              boxShadow: predictionDone
+                ? '0 0 20px rgba(16, 185, 129, 0.25)'
+                : '0 0 20px rgba(245, 158, 11, 0.22)'
             }}>
-              <CheckCircle2 size={36} />
+              {predictionDone ? <CheckCircle2 size={36} /> : <AlertTriangle size={34} />}
             </div>
             <h2 style={{ fontSize: 'var(--font-size-3xl)', fontWeight: 800, marginBottom: 'var(--space-2)' }}>
-              Case Created &amp; Preprocessed!
+              {bannerHeading}
             </h2>
             <p style={{ color: 'var(--color-text-3)', fontSize: 'var(--font-size-base)' }}>
-              Your mobile skin capture has been ingested, orientation-corrected, and normalized to 224×224 resolution.
+              {bannerSubtext}
             </p>
           </div>
 
@@ -361,6 +483,19 @@ export default function NewAnalysisPage() {
                 }}>
                   Processing device: {prediction.device}
                 </p>
+
+                {file && createdCase?.id && (
+                  <div style={{ marginTop: 12 }}>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={handleReanalyze}
+                      disabled={retryingAi || retryingGradcam}
+                    >
+                      <RefreshCw size={14} /> {retryingAi ? 'Re-analyzing...' : 'Run New Re-analysis'}
+                    </button>
+                  </div>
+                )}
               </>
             ) : (
               <div className="alert alert-warning">
@@ -759,10 +894,26 @@ export default function NewAnalysisPage() {
             ) : (
               <div className="alert alert-warning">
                 <AlertTriangle size={20} />
-                <span>
-                  {gradcamError ||
-                    'Grad-CAM visualization is unavailable.'}
-                </span>
+                <div style={{ flex: 1 }}>
+                  <span>
+                    {gradcamError ||
+                      'Grad-CAM visualization is unavailable.'}
+                  </span>
+                  {file && (
+                    <div>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        style={{ marginTop: 10 }}
+                        onClick={handleRetryGradcam}
+                        disabled={retryingGradcam || retryingAi}
+                      >
+                        <RefreshCw size={14} />{' '}
+                        {retryingGradcam ? 'Retrying Grad-CAM...' : 'Retry Grad-CAM Only'}
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -842,7 +993,7 @@ export default function NewAnalysisPage() {
             {/* Left: Image Upload */}
             <div>
               <label className="form-label" style={{ marginBottom: 'var(--space-2)' }}>
-                Skin Lesion Image (JPG, PNG)
+                Skin Lesion Image (JPG, PNG, WEBP)
               </label>
 
               {!preview ? (
@@ -864,7 +1015,7 @@ export default function NewAnalysisPage() {
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept=".jpg,.jpeg,.png"
+                    accept=".jpg,.jpeg,.png,.webp"
                     className="sr-only"
                     onChange={onFileInputChange}
                   />
@@ -881,7 +1032,7 @@ export default function NewAnalysisPage() {
                   </div>
 
                   <div className="dropzone-hint">
-                    Supports JPG, JPEG, PNG • Up to 10 MB
+                    Supports JPG, JPEG, PNG, WEBP • Up to 10 MB
                   </div>
                 </div>
               ) : (
@@ -1005,7 +1156,7 @@ export default function NewAnalysisPage() {
                     fontSize: 'var(--font-size-xs)',
                     marginBottom: '4px'
                   }}>
-                    <span>Uploading, preprocessing and running AI...</span>
+                    <span>{STAGE_LABELS[analysisStage] || 'Processing skin analysis...'}</span>
                     <span>{progress}%</span>
                   </div>
 
@@ -1027,7 +1178,7 @@ export default function NewAnalysisPage() {
                 {step === 'uploading' ? (
                   <>
                     <span className="spinner" />
-                    <span>Processing Image...</span>
+                    <span>{STAGE_LABELS[analysisStage] || 'Processing Image...'}</span>
                   </>
                 ) : (
                   <>

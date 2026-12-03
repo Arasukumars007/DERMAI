@@ -9,6 +9,35 @@ function isLocalApiBase() {
   return API_BASE.includes('127.0.0.1') || API_BASE.includes('localhost');
 }
 
+function _sanitizeHttpErrorMessage(status, data, rawText = '') {
+  let message = '';
+  if (typeof data?.detail === 'string') {
+    message = data.detail;
+  } else if (Array.isArray(data?.detail)) {
+    message = data.detail
+      .map((item) => item?.msg || JSON.stringify(item))
+      .join('; ');
+  } else if (data?.detail && typeof data.detail === 'object') {
+    message = JSON.stringify(data.detail);
+  } else if (rawText && !rawText.trim().startsWith('<')) {
+    message = rawText.trim().slice(0, 240);
+  }
+
+  if (status === 502 || status === 503 || status === 504) {
+    return (
+      message ||
+      `The AI backend service is temporarily unavailable or restarting (HTTP ${status}). Your case was saved safely — please retry in a few seconds.`
+    );
+  }
+  if (status >= 500) {
+    return (
+      message ||
+      `A server error occurred while processing the request (HTTP ${status}). Please try again.`
+    );
+  }
+  return message || `Request failed (${status})`;
+}
+
 async function request(path, options = {}) {
   const { timeoutMs = 60000, ...fetchOptions } = options;
   const headers = { ...(fetchOptions.headers || {}) };
@@ -31,37 +60,33 @@ async function request(path, options = {}) {
   } catch (err) {
     if (err?.name === 'AbortError') {
       throw new Error(
-        `Request timed out after ${Math.round(timeoutMs / 1000)}s waiting for DermAI backend (${API_BASE}). First-time cloud model startup may take up to a minute; please retry.`
+        `Request timed out after ${Math.round(timeoutMs / 1000)}s waiting for DermAI backend. Cold model startup or large images may take longer; please retry.`
       );
     }
     if (isLocalApiBase()) {
       throw new Error(
-        `Cannot connect to local DermAI backend at ${API_BASE}. Check that FastAPI is running.`
+        'Cannot connect to the local DermAI backend. Check that FastAPI is running.'
       );
     }
     throw new Error(
-      `Cannot connect to DermAI backend (${API_BASE}). The server may be waking up, restarting, or experiencing a transient network error. Please retry.`
+      'Cannot reach the DermAI backend. The server may be waking up, restarting, or experiencing a transient network issue. Please retry.'
     );
   } finally {
     clearTimeout(timeoutId);
   }
 
-  const data = await response.json().catch(() => ({}));
+  const rawText = await response.text().catch(() => '');
+  let data = {};
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = {};
+    }
+  }
 
   if (!response.ok) {
-    let message = `Request failed (${response.status})`;
-
-    if (typeof data.detail === 'string') {
-      message = data.detail;
-    } else if (Array.isArray(data.detail)) {
-      message = data.detail
-        .map((item) => item.msg || JSON.stringify(item))
-        .join('; ');
-    } else if (data.detail && typeof data.detail === 'object') {
-      message = JSON.stringify(data.detail);
-    }
-
-    const error = new Error(message);
+    const error = new Error(_sanitizeHttpErrorMessage(response.status, data, rawText));
     error.status = response.status;
     throw error;
   }
@@ -231,6 +256,7 @@ export const casesApi = {
 
 // ---- AI Prediction API ----------------------------------
 export const aiApi = {
+  health: () => request('/health', { timeoutMs: 25000 }),
 
   gradcam: (file) => {
     const form = new FormData();
@@ -243,10 +269,16 @@ export const aiApi = {
     });
   },
 
-  predict: (file, caseId) => {
+  predict: (file, caseId, options = {}) => {
     const form = new FormData();
     form.append('image', file);
     form.append('case_id', String(caseId));
+    if (options.idempotencyKey) {
+      form.append('idempotency_key', String(options.idempotencyKey));
+    }
+    if (options.forceReanalyze) {
+      form.append('force_reanalyze', 'true');
+    }
 
     return request('/predict', {
       method: 'POST',

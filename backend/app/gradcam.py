@@ -7,19 +7,34 @@ import logging
 import numpy as np
 import torch
 import torch.nn.functional as F
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .ai_model import DEVICE, MODEL_VERSION, load_model, transform
+from .memory_utils import release_memory
 
 logger = logging.getLogger("dermai.gradcam")
+_ALLOWED_FORMATS = {"JPEG", "PNG", "WEBP"}
 
 
 def generate_gradcam(image_bytes: bytes):
     logger.info("generate_gradcam start (%d bytes)", len(image_bytes))
-    with Image.open(BytesIO(image_bytes)) as img:
-        image = ImageOps.exif_transpose(img).convert("RGB")
-        original_224 = image.resize((224, 224))
-        input_tensor = transform(image).unsqueeze(0).to(DEVICE)
+    original_224 = None
+    result_image = None
+    try:
+        with Image.open(BytesIO(image_bytes)) as img:
+            fmt = str(img.format or "").upper()
+            if fmt and fmt not in _ALLOWED_FORMATS:
+                raise ValueError(f"Unsupported image format '{fmt}'. Upload JPEG, PNG, or WEBP.")
+            transposed = ImageOps.exif_transpose(img)
+            rgb = transposed if transposed.mode == "RGB" else transposed.convert("RGB")
+            original_224 = rgb.resize((224, 224))
+            input_tensor = transform(rgb).unsqueeze(0).to(DEVICE)
+            if rgb is not transposed and rgb is not img:
+                rgb.close()
+            if transposed is not img:
+                transposed.close()
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise ValueError("Invalid or unsupported image file.") from exc
 
     model, classes = load_model()
     model.eval()
@@ -70,7 +85,7 @@ def generate_gradcam(image_bytes: bytes):
         result_image = Image.fromarray(overlay)
 
         buffer = BytesIO()
-        result_image.save(buffer, format="PNG")
+        result_image.save(buffer, format="PNG", compress_level=3)
 
         encoded_image = base64.b64encode(
             buffer.getvalue()
@@ -99,6 +114,10 @@ def generate_gradcam(image_bytes: bytes):
         }
 
     finally:
+        if original_224 is not None:
+            original_224.close()
+        if result_image is not None:
+            result_image.close()
         feat_prev = act = pooled = output = probabilities = None
         model.zero_grad(set_to_none=True)
-        gc.collect()
+        release_memory()

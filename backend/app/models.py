@@ -103,6 +103,9 @@ class Prediction(Base):
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
 
     model_name = Column(String(100), default="EfficientNet-B0", nullable=False)
+    model_version = Column(String(100), nullable=True)
+    image_version = Column(String(255), nullable=True)
+    idempotency_key = Column(String(128), nullable=True, index=True)
     predicted_class = Column(String(20), nullable=False)
     confidence = Column(Float, nullable=False)
 

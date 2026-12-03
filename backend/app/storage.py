@@ -162,14 +162,15 @@ def save_file_from_path(local_path: Path, filename: str, content_type: str | Non
 
     try:
         with open(local_path, "rb") as fh:
-            resp = _get_session().post(
+            with _get_session().post(
                 endpoint,
                 headers=headers,
                 data=fh,
                 timeout=STORAGE_TIMEOUT_SECONDS,
-            )
-        if resp.status_code not in (200, 201):
-            logger.error("Supabase Storage upload failed for '%s': HTTP %s", clean_name, resp.status_code)
+            ) as resp:
+                status_code = resp.status_code
+        if status_code not in (200, 201):
+            logger.error("Supabase Storage upload failed for '%s': HTTP %s", clean_name, status_code)
             raise HTTPException(
                 status_code=502,
                 detail="Persistent cloud image storage upload failed. Please try again.",
