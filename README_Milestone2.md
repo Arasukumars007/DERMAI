@@ -1,106 +1,51 @@
 # DermAI – Milestone 2
 
+> **Medical Safety Disclaimer:** DermAI is a **research, screening, and clinical decision-support prototype**. It is **not** an autonomous medical diagnostic system.
+
 ## 1. Project Overview
 
-DermAI is a research prototype for skin-lesion image classification using deep learning. It uses the PAD-UFES-20 dataset and EfficientNet-B0 to classify images into six categories.
+Milestone 2 expands DermAI (`FastAPI` + `SQLite` + `PyTorch` + `React/Vite`) with multi-metric **Image Quality Assessment (IQA)**, **Experimental Heuristic Lesion Localization**, **Multi-Architecture CNN Evaluation** (`EfficientNet-B0` vs `MobileNet-V3-Large`; `ResNet-50` deferred), comprehensive classification reports/ROC-AUC metrics, and an upgraded **ML Engineer Dashboard**.
 
-## 2. Dataset
+## 2. Dataset & Patient-Disjoint Splits
 
-Dataset: PAD-UFES-20
+- **Dataset:** PAD-UFES-20 (`2,298` images, `1,373` patients, `6` classes: `ACK`, `BCC`, `MEL`, `NEV`, `SCC`, `SEK`).
+- **Splits (`0` patient & `0` image overlap):**
+  - Training: `1,640` images (`978` patients)
+  - Validation: `329` images (`198` patients)
+  - Testing (Held-out): `329` images (`197` patients)
 
-Classes:
-- ACK
-- BCC
-- MEL
-- NEV
-- SCC
-- SEK
+## 3. Model Development & Comparison
 
-Dataset split:
-- Training: 1,640 images
-- Validation: 329 images
-- Testing: 329 images
+| Model | Status | Epochs (Best/Max) | Val Acc | Val Macro F1 | Test Acc | Test Macro F1 | Weighted F1 | OvR Macro AUC | Params | Batch CPU Latency |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **EfficientNet-B0 Baseline** *(Active & Recommended)* | **Evaluated** | `7 / 10` | `71.12%` | `0.6586` | `72.04%` | `0.6606` | `0.7197` | `0.9034` | `4,015,234` | `297.96 ms/img` |
+| **MobileNet-V3-Large (5-Epoch)** | **Evaluated** | `3 / 5` | `67.78%` | `0.5989` | `69.91%` | `0.6193` | `0.6884` | `0.9179` | `4,209,718` | `196.37 ms/img` |
+| **ResNet-50** | **Deferred** | — | — | — | — | — | — | — | `23,520,326` | Deferred (CPU constraints) |
 
-The dataset was split using patient-disjoint separation to reduce patient-level data leakage.
+- **Selected Baseline (by validation macro F1):** **EfficientNet-B0 Baseline** (`training/outputs/efficientnet_b0_best.pth` preserved unchanged).
 
-## 3. Model Development
+## 4. Pipeline Additions (Milestone 2)
 
-Baseline model: EfficientNet-B0 pretrained on ImageNet.
+- **Image Quality Assessment (`backend/app/iqa.py`):** Experimental blur, brightness, exposure, contrast, resolution, and MIME/integrity validation (`GET /cases/{case_id}/quality`).
+- **Experimental Lesion Localization (`backend/app/lesion_detector.py`):** Adaptive Otsu + morphological bounding box, binary mask, overlay, and ROI extraction with graceful blank-image failure (`GET /cases/{case_id}/localization`). Marked `PARTIAL` (PAD-UFES-20 lacks ground-truth segmentation masks).
+- **ML Telemetry & Visual Artifacts (`GET /ml/experiments`, `GET /ml/artifacts/{name}`):** Serves comparison chart, confusion matrices, OvR ROC curves, and training curves to authenticated ML Engineers & Admins.
 
-Three additional training experiments were conducted:
+## 5. Documentation & Verification Files
 
-- Experiment 1: Modified augmentation, label smoothing and AdamW.
-- Experiment 2: Staged fine-tuning with a frozen backbone initially.
-- Experiment 3: Partial backbone fine-tuning with stronger regularization and augmentation.
+- [`docs/MILESTONE2_REPORT.md`](docs/MILESTONE2_REPORT.md) — Complete Milestone 2 technical report
+- [`docs/MILESTONE2_VERIFICATION.md`](docs/MILESTONE2_VERIFICATION.md) — 11-requirement & 6-outcome audit matrix
+- [`docs/MILESTONE2_TEST_RESULTS.md`](docs/MILESTONE2_TEST_RESULTS.md) — Automated suite outputs, latency benchmarks, & Docker commands
+- [`docs/MODEL_COMPARISON.md`](docs/MODEL_COMPARISON.md) & [`docs/MODEL_TRAINING.md`](docs/MODEL_TRAINING.md) — Training & evaluation breakdown
+- [`docs/IMAGE_QUALITY_ASSESSMENT.md`](docs/IMAGE_QUALITY_ASSESSMENT.md) & [`docs/LESION_DETECTION.md`](docs/LESION_DETECTION.md) — Pipeline specifications & limitations
+- [`verify_milestone2.py`](verify_milestone2.py) (`12/12 PASSED`), [`verify_milestone2_phase3.py`](verify_milestone2_phase3.py) (`19/19 PASSED`), [`verify_milestone2_phase2.py`](verify_milestone2_phase2.py) (`23/23 PASSED`)
 
-## 4. Model Evaluation
+## 6. Running the Application
 
-| Model | Evaluation | Macro F1 |
-|---|---|---:|
-| Baseline EfficientNet-B0 | Test | 66.06% |
-| Experiment 1 | Test | 60.26% |
-| Experiment 2 | Validation | 52.12% |
-| Experiment 3 | Validation | 43.05% |
-
-Selected model: Baseline EfficientNet-B0.
-
-The baseline achieved:
-- Accuracy: 72.04%
-- Macro F1: 66.06%
-- Weighted F1: 71.97%
-
-## 5. Backend Integration
-
-- FastAPI backend.
-- Image prediction endpoint.
-- Prediction storage using SQLite.
-- Saved prediction retrieval.
-- User authentication and case ownership checks.
-
-## 6. Frontend Integration
-
-- React frontend.
-- Patient dashboard.
-- Case management.
-- Saved AI prediction display.
-- Prediction history and charts.
-
-## 7. Important Output Files
-
-- `training/outputs/efficientnet_b0_best.pth`
-- `training/outputs/evaluation_summary.json`
-- `training/outputs/test_classification_report.csv`
-- `training/outputs/test_predictions.csv`
-- `training/outputs/confusion_matrix.png`
-
-## 8. Running the Application
-
-Backend (from the backend directory):
-
+Backend (from `DermAI/`):
 ```powershell
-python -m uvicorn app.main:app --reload
+..\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --reload
 ```
-
-Frontend (from the frontend directory):
-
+Frontend (from `DermAI/frontend/`):
 ```powershell
 npm run dev
 ```
-
-Backend URL: http://127.0.0.1:8000
-
-API documentation: http://127.0.0.1:8000/docs
-
-Frontend URL: http://localhost:5173
-
-## 9. Limitations
-
-- The model is an experimental research prototype and is not clinically validated.
-- The test set contains only seven MEL examples, limiting confidence in that class's performance estimate.
-- Further validation using larger and more diverse datasets is necessary.
-
-## 10. Milestone 2 Outcome
-
-Dataset preparation, baseline model development, three training experiments, model evaluation, model selection, backend integration and frontend integration have been completed.
-
-The baseline EfficientNet-B0 checkpoint is retained as the selected model for the next milestone.

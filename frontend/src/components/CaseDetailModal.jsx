@@ -1,9 +1,12 @@
+import SecureImage from './SecureImage';
 
 import React, { useState, useEffect } from 'react';
 import {
   X, FileText, Image as ImageIcon, Download, Trash2,
-  CheckCircle2, AlertTriangle, Scan
+  CheckCircle2, AlertTriangle, Scan, Crosshair, ShieldCheck
 } from 'lucide-react';
+import { jsPDF } from 'jspdf';
+import { autoTable } from 'jspdf-autotable';
 import { casesApi, aiApi } from '../api';
 
 const CLASS_NAMES = {
@@ -31,16 +34,19 @@ export default function CaseDetailModal({
   const [error, setError] = useState('');
 
   const [prediction, setPrediction] = useState(null);
+  const [predictionHistory, setPredictionHistory] = useState([]);
   const [predictionLoading, setPredictionLoading] = useState(false);
   const [predictionError, setPredictionError] = useState('');
+  const [exportingReport, setExportingReport] = useState('');
 
-  // Retrieve the saved AI prediction whenever the inspected case changes.
+  // Retrieve the saved AI prediction(s) whenever the inspected case changes.
   useEffect(() => {
     let cancelled = false;
 
     async function loadPrediction() {
       if (!activeCase?.id) {
         setPrediction(null);
+        setPredictionHistory([]);
         setPredictionLoading(false);
         return;
       }
@@ -48,12 +54,17 @@ export default function CaseDetailModal({
       setPredictionLoading(true);
       setPredictionError('');
       setPrediction(null);
+      setPredictionHistory([]);
 
       try {
-        const result = await aiApi.getPrediction(activeCase.id);
+        const [latestRes, listRes] = await Promise.all([
+          aiApi.getPrediction(activeCase.id),
+          aiApi.getPredictions(activeCase.id).catch(() => ({ predictions: [] })),
+        ]);
 
         if (!cancelled) {
-          setPrediction(result.prediction || null);
+          setPrediction(latestRes.prediction || null);
+          setPredictionHistory(Array.isArray(listRes?.predictions) ? listRes.predictions : []);
         }
       } catch (err) {
         if (!cancelled) {
@@ -84,6 +95,22 @@ export default function CaseDetailModal({
   const prepUrl = activeCase.processed_filename
     ? casesApi.getImageUrl(activeCase.processed_filename)
     : null;
+
+  const overlayUrl = activeCase.overlay_filename
+    ? casesApi.getImageUrl(activeCase.overlay_filename)
+    : null;
+
+  const maskUrl = activeCase.mask_filename
+    ? casesApi.getImageUrl(activeCase.mask_filename)
+    : null;
+
+  const roiUrl = activeCase.roi_filename
+    ? casesApi.getImageUrl(activeCase.roi_filename)
+    : null;
+
+  const iqa = typeof activeCase.image_quality_details === 'string'
+    ? (() => { try { return JSON.parse(activeCase.image_quality_details); } catch (e) { return null; } })()
+    : activeCase.image_quality_details;
 
   const formattedDate = new Date(activeCase.created_at).toLocaleString(
     'en-GB',
@@ -124,6 +151,70 @@ export default function CaseDetailModal({
     if (!Number.isFinite(number)) return '0.00%';
 
     return `${(number <= 1 ? number * 100 : number).toFixed(2)}%`;
+  };
+
+  const handleExportReport = async (fmt) => {
+    if (!activeCase?.id) return;
+    setExportingReport(fmt);
+    setError('');
+    try {
+      if (fmt === 'json' || fmt === 'csv') {
+        const blob = await casesApi.downloadReport(activeCase.id, fmt);
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `dermai_case_${activeCase.id}_report.${fmt}`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      } else if (fmt === 'pdf') {
+        // Fetch authorized backend JSON payload so audit logging & notifications also record report generation
+        const blob = await casesApi.downloadReport(activeCase.id, 'json');
+        const report = JSON.parse(await blob.text());
+        const doc = new jsPDF();
+        doc.setFontSize(17);
+        doc.setTextColor(13, 148, 136);
+        doc.text('DermAI — Case Screening & Research Report', 14, 18);
+        doc.setFontSize(9.5);
+        doc.setTextColor(80, 80, 80);
+        doc.text(`Generated: ${report.generated_at_utc} | Case #${activeCase.id}: ${activeCase.title}`, 14, 25);
+
+        const rows = [
+          ['Case Title', activeCase.title || '—'],
+          ['Created At', formattedDate],
+          ['Clinical Review Status', activeCase.clinical_status || 'pending_review'],
+          ['Clinician Notes', activeCase.clinician_notes || 'Pending review'],
+          ['Image Quality Status', iqa?.overall_quality || activeCase.image_quality_status || 'not_assessed'],
+          ['Lesion Localization', activeCase.localization_status || 'not_attempted'],
+        ];
+        if (report.ai_prediction) {
+          rows.push(
+            ['AI Model & Version', `${report.ai_prediction.model_name} (${report.ai_prediction.model_version})`],
+            ['Predicted Class', `${CLASS_NAMES[report.ai_prediction.predicted_class] || report.ai_prediction.predicted_class} (${report.ai_prediction.predicted_class})`],
+            ['Model Confidence', formatPercentage(report.ai_prediction.confidence)],
+            ['Explainability', report.ai_prediction.explainability_method],
+            ['Prediction Timestamp', report.ai_prediction.created_at]
+          );
+        }
+        autoTable(doc, { startY: 32, head: [['Field', 'Value']], body: rows, theme: 'grid', headStyles: { fillColor: [13, 148, 136] } });
+        if (report.ai_prediction?.class_probabilities) {
+          const probRows = Object.entries(report.ai_prediction.class_probabilities)
+            .sort((a, b) => b[1] - a[1])
+            .map(([cls, p]) => [`${CLASS_NAMES[cls] || cls} (${cls})`, formatPercentage(p)]);
+          autoTable(doc, { startY: doc.lastAutoTable.finalY + 8, head: [['Class', 'Probability']], body: probRows, theme: 'striped' });
+        }
+        const finalY = (doc.lastAutoTable?.finalY || 120) + 10;
+        doc.setFontSize(8.5);
+        doc.setTextColor(120, 60, 20);
+        doc.text(doc.splitTextToSize(`Research Disclaimer: ${report.research_disclaimer}`, 180), 14, Math.min(finalY, 275));
+        doc.save(`dermai_case_${activeCase.id}_report.pdf`);
+      }
+    } catch (err) {
+      setError(err.message || `Failed to export ${fmt.toUpperCase()} report.`);
+    } finally {
+      setExportingReport('');
+    }
   };
 
   return (
@@ -348,6 +439,22 @@ export default function CaseDetailModal({
                     {prediction.prediction_id}
                   </p>
                 </div>
+
+                {predictionHistory.length > 1 && (
+                  <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--color-border)' }}>
+                    <strong style={{ fontSize: '0.82rem', display: 'block', marginBottom: 6 }}>
+                      Prediction History Comparison ({predictionHistory.length} runs)
+                    </strong>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {predictionHistory.map((p, idx) => (
+                        <div key={p.prediction_id || idx} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem', padding: '6px 8px', background: 'var(--color-bg)', borderRadius: 6, border: '1px solid var(--color-border)' }}>
+                          <span><strong>{p.predicted_class}</strong> ({formatPercentage(p.confidence)}) · {p.model_name}</span>
+                          <span style={{ color: 'var(--color-text-3)' }}>{new Date(p.created_at).toLocaleString()}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </>
             )}
 
@@ -363,6 +470,100 @@ export default function CaseDetailModal({
               </span>
             </div>
           </div>
+
+          {/* Image Quality Assessment (IQA) Summary */}
+          {iqa && (
+            <div
+              className="card"
+              style={{
+                marginBottom: 'var(--space-5)',
+                padding: 'var(--space-4)',
+                background: 'var(--color-surface-subtle)',
+                border: '1px solid var(--color-border)',
+                borderRadius: 'var(--radius-lg)',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  marginBottom: 'var(--space-3)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
+                  <ShieldCheck size={18} style={{ color: 'var(--color-primary)' }} />
+                  <strong style={{ fontSize: '0.85rem' }}>Image Quality Assessment (IQA)</strong>
+                </div>
+                <span
+                  className={`badge ${
+                    iqa.overall_quality === 'good'
+                      ? 'badge-green'
+                      : iqa.overall_quality === 'acceptable'
+                      ? 'badge-yellow'
+                      : 'badge-red'
+                  }`}
+                  style={{ textTransform: 'capitalize', fontWeight: 700 }}
+                >
+                  Quality: {iqa.overall_quality}
+                </span>
+              </div>
+
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))',
+                  gap: 'var(--space-2)',
+                  fontSize: '0.75rem',
+                }}
+              >
+                <div style={{ background: 'var(--color-surface)', padding: '8px', borderRadius: 'var(--radius-sm)' }}>
+                  <span style={{ color: 'var(--color-text-3)' }}>Blur (Laplacian):</span>
+                  <div style={{ fontWeight: 700, marginTop: 2 }}>{iqa.blur_score?.toFixed(1) ?? 'N/A'}</div>
+                </div>
+                <div style={{ background: 'var(--color-surface)', padding: '8px', borderRadius: 'var(--radius-sm)' }}>
+                  <span style={{ color: 'var(--color-text-3)' }}>Brightness:</span>
+                  <div style={{ fontWeight: 700, marginTop: 2 }}>{iqa.brightness_score?.toFixed(1) ?? 'N/A'} ({iqa.exposure_assessment || 'normal'})</div>
+                </div>
+                <div style={{ background: 'var(--color-surface)', padding: '8px', borderRadius: 'var(--radius-sm)' }}>
+                  <span style={{ color: 'var(--color-text-3)' }}>Contrast (Std):</span>
+                  <div style={{ fontWeight: 700, marginTop: 2 }}>{iqa.contrast_score?.toFixed(1) ?? 'N/A'}</div>
+                </div>
+                <div style={{ background: 'var(--color-surface)', padding: '8px', borderRadius: 'var(--radius-sm)' }}>
+                  <span style={{ color: 'var(--color-text-3)' }}>Resolution:</span>
+                  <div style={{ fontWeight: 700, marginTop: 2 }}>
+                    {iqa.resolution?.width} × {iqa.resolution?.height}
+                  </div>
+                </div>
+              </div>
+
+              {iqa.quality_warnings && iqa.quality_warnings.length > 0 && (
+                <div style={{ marginTop: 'var(--space-3)' }}>
+                  {iqa.quality_warnings.map((w, idx) => (
+                    <div key={idx} style={{ fontSize: '0.72rem', color: '#f59e0b', display: 'flex', alignItems: 'center', gap: 6, marginTop: 2 }}>
+                      <AlertTriangle size={12} /> {w}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {iqa.recapture_recommendation && (
+                <div
+                  style={{
+                    marginTop: 'var(--space-3)',
+                    padding: '8px 12px',
+                    borderRadius: 'var(--radius-sm)',
+                    background: 'rgba(245, 158, 11, 0.1)',
+                    border: '1px solid rgba(245, 158, 11, 0.25)',
+                    fontSize: '0.74rem',
+                    color: '#d97706',
+                  }}
+                >
+                  <strong>Recapture Guidance:</strong> {iqa.recapture_recommendation}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Image Inspection Tabs */}
           {(rawUrl || prepUrl) ? (
@@ -389,7 +590,7 @@ export default function CaseDetailModal({
                   onClick={() => setActiveTab('preprocessed')}
                   disabled={!prepUrl}
                 >
-                  <Scan size={14} /> 224×224 Preprocessed Canvas
+                  <Scan size={14} /> 224×224 Canvas
                 </button>
 
                 <button
@@ -403,7 +604,21 @@ export default function CaseDetailModal({
                   onClick={() => setActiveTab('original')}
                   disabled={!rawUrl}
                 >
-                  <ImageIcon size={14} /> Original Mobile Upload
+                  <ImageIcon size={14} /> Original Upload
+                </button>
+
+                <button
+                  type="button"
+                  className={`btn btn-sm ${
+                    activeTab === 'localization'
+                      ? 'btn-primary'
+                      : 'btn-ghost'
+                  }`}
+                  style={{ flex: 1 }}
+                  onClick={() => setActiveTab('localization')}
+                  disabled={!overlayUrl && activeCase.localization_status !== 'failed'}
+                >
+                  <Crosshair size={14} /> Lesion Localization
                 </button>
               </div>
 
@@ -436,7 +651,7 @@ export default function CaseDetailModal({
                         background: '#ffffff',
                       }}
                     >
-                      <img
+                      <SecureImage
                         src={prepUrl}
                         alt={`Preprocessed canvas for ${activeCase.title}`}
                         style={{
@@ -458,6 +673,93 @@ export default function CaseDetailModal({
                       224 × 224 • RGB • Lanczos Normalised PNG
                     </div>
                   </div>
+                ) : activeTab === 'localization' ? (
+                  <div style={{ width: '100%', textAlign: 'center' }}>
+                    {activeCase.localization_status === 'success' && overlayUrl ? (
+                      <div>
+                        <div style={{ maxHeight: 260, maxWidth: '100%', margin: '0 auto' }}>
+                          <SecureImage
+                            src={overlayUrl}
+                            alt="Lesion Bounding Box Overlay"
+                            style={{
+                              maxHeight: 250,
+                              maxWidth: '100%',
+                              objectFit: 'contain',
+                              borderRadius: 'var(--radius)',
+                            }}
+                          />
+                        </div>
+                        <div
+                          style={{
+                            marginTop: 'var(--space-3)',
+                            display: 'flex',
+                            justifyContent: 'center',
+                            alignItems: 'center',
+                            gap: 'var(--space-4)',
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          {maskUrl && (
+                            <div style={{ textAlign: 'center' }}>
+                              <SecureImage
+                                src={maskUrl}
+                                alt="Binary Mask"
+                                style={{ width: 64, height: 64, objectFit: 'contain', border: '1px solid #10b981', borderRadius: 4 }}
+                              />
+                              <div style={{ fontSize: '0.65rem', color: '#6ee7b7', marginTop: 2 }}>Binary Mask</div>
+                            </div>
+                          )}
+                          {roiUrl && (
+                            <div style={{ textAlign: 'center' }}>
+                              <SecureImage
+                                src={roiUrl}
+                                alt="Cropped ROI"
+                                style={{ width: 64, height: 64, objectFit: 'contain', border: '1px solid #06b6d4', borderRadius: 4 }}
+                              />
+                              <div style={{ fontSize: '0.65rem', color: '#67e8f9', marginTop: 2 }}>Cropped ROI</div>
+                            </div>
+                          )}
+                          <div style={{ fontSize: '0.72rem', color: '#e2e8f0', textAlign: 'left' }}>
+                            <div><strong>Status:</strong> {activeCase.localization_status || 'success'}</div>
+                            <div>
+                              <strong>Method:</strong>{' '}
+                              {activeCase.localization_method || 'CLAHE-LAB Adaptive Otsu + MRF Refinement'}
+                            </div>
+                            <div>
+                              <strong>Bounding Box:</strong>{' '}
+                              {Array.isArray(activeCase.lesion_bbox)
+                                ? `[${activeCase.lesion_bbox.join(', ')}]`
+                                : 'Detected'}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div style={{ padding: 'var(--space-4)', color: '#f59e0b' }}>
+                        <AlertTriangle size={24} style={{ margin: '0 auto var(--space-2)' }} />
+                        <p style={{ fontSize: '0.8rem', margin: '0 0 4px 0', fontWeight: 600 }}>
+                          Status: {activeCase.localization_status || 'failed'}
+                        </p>
+                        <p style={{ fontSize: '0.8rem', margin: 0 }}>
+                          {activeCase.localization_failure_reason ||
+                            'Lesion localization could not isolate a candidate region in this photo.'}
+                        </p>
+                        <p style={{ fontSize: '0.7rem', margin: '6px 0 0 0', opacity: 0.8 }}>
+                          Full-image AI classification and Grad-CAM operate independently of localization.
+                        </p>
+                      </div>
+                    )}
+                    <div
+                      style={{
+                        marginTop: 'var(--space-2)',
+                        fontSize: '0.68rem',
+                        color: 'rgba(255, 255, 255, 0.55)',
+                        fontStyle: 'italic',
+                      }}
+                    >
+                      Experimental research heuristic. PAD-UFES-20 lacks ground-truth segmentation masks.
+                    </div>
+                  </div>
                 ) : rawUrl ? (
                   <div
                     style={{
@@ -465,7 +767,7 @@ export default function CaseDetailModal({
                       maxWidth: '100%',
                     }}
                   >
-                    <img
+                    <SecureImage
                       src={rawUrl}
                       alt={`Original upload for ${activeCase.title}`}
                       style={{
@@ -628,7 +930,32 @@ export default function CaseDetailModal({
         </div>
 
         {/* Modal Footer */}
-        <div className="modal-footer">
+        <div className="modal-footer" style={{ flexWrap: 'wrap', gap: '8px' }}>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => handleExportReport('pdf')}
+            disabled={Boolean(exportingReport)}
+          >
+            <Download size={14} /> {exportingReport === 'pdf' ? 'Exporting…' : 'Report PDF'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => handleExportReport('csv')}
+            disabled={Boolean(exportingReport)}
+          >
+            <Download size={14} /> {exportingReport === 'csv' ? 'Exporting…' : 'Report CSV'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => handleExportReport('json')}
+            disabled={Boolean(exportingReport)}
+          >
+            <Download size={14} /> {exportingReport === 'json' ? 'Exporting…' : 'Report JSON'}
+          </button>
+
           {prepUrl && (
             <a
               href={prepUrl}

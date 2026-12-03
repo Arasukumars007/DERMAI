@@ -1,4 +1,11 @@
-from .ai_model import predict_skin_image
+import asyncio
+import hashlib
+import logging
+import sys
+import threading
+import time
+from io import BytesIO
+from weakref import WeakKeyDictionary
 
 import os
 
@@ -24,21 +31,33 @@ from sqlalchemy.exc import IntegrityError
 
 from dotenv import load_dotenv
 
-from fastapi import File, UploadFile, HTTPException
-
-from .gradcam import generate_gradcam
-
-
-
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 
 
-from .database import Base, engine, get_db
+import tempfile
 
-from .models import User, Case, AuditLog, Prediction
+from .database import Base, engine, get_db, get_database_backend_info
+from .memory_utils import (
+    MAX_WORKING_IMAGE_DIM,
+    read_exif_oriented_size,
+    release_memory,
+)
 
-from .schemas import AdminUserCreate
+from .storage import (
+    validate_storage_configuration,
+    save_file_from_path,
+    delete_files as delete_stored_files,
+    read_bytes as read_stored_bytes,
+    stream_image_response,
+    sanitize_filename as sanitize_stored_filename,
+    get_storage_info,
+    get_storage_backend,
+)
+
+from .models import User, Case, AuditLog, Prediction, Notification
+
+from .schemas import AdminUserCreate, NotificationOut
 from .schemas import (
 
     UserCreate,
@@ -48,6 +67,7 @@ from .schemas import (
     Token,
 
     CaseCreate,
+    CaseUpdate,
 
     CaseOut,
 
@@ -56,6 +76,7 @@ from .schemas import (
     UserProfileUpdate,
 
     ClinicalReviewUpdate,
+    CaseAssignmentUpdate,
 
     UserRoleUpdate,
 
@@ -77,9 +98,9 @@ from .init_db import run_migrations_and_seed
 
 
 
-# Ensure schema migrations and seeds are executed
-
+# Ensure schema migrations, seeds, and persistent storage config are valid
 run_migrations_and_seed()
+validate_storage_configuration()
 
 
 
@@ -101,6 +122,42 @@ app = FastAPI(
 
 
 
+app_logger = logging.getLogger("dermai.api")
+if not app_logger.handlers:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
+
+# Bounded concurrency for memory-intensive endpoints (prevents overlapping spikes >512 MB)
+_SEMAPHORE_MAP_LOCK = threading.Lock()
+_LOOP_HEAVY_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+_PREDICT_LOCKS_GUARD = threading.Lock()
+_PREDICT_KEY_LOCKS: dict[str, threading.Lock] = {}
+MODEL_VERSION_ID = "1.0.0-efficientnet_b0_best"
+
+
+def _get_heavy_semaphore() -> asyncio.Semaphore:
+    """Return a per-event-loop semaphore limiting simultaneous heavy image/AI pipelines to 1."""
+    loop = asyncio.get_running_loop()
+    with _SEMAPHORE_MAP_LOCK:
+        sem = _LOOP_HEAVY_SEMAPHORES.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(1)
+            _LOOP_HEAVY_SEMAPHORES[loop] = sem
+        return sem
+
+
+def _get_predict_key_lock(lock_key: str) -> threading.Lock:
+    """Return a per-prediction-key lock to serialize concurrent duplicate retries safely."""
+    with _PREDICT_LOCKS_GUARD:
+        if len(_PREDICT_KEY_LOCKS) > 512:
+            for k in list(_PREDICT_KEY_LOCKS.keys())[:256]:
+                if not _PREDICT_KEY_LOCKS[k].locked():
+                    _PREDICT_KEY_LOCKS.pop(k, None)
+        lock = _PREDICT_KEY_LOCKS.get(lock_key)
+        if lock is None:
+            lock = threading.Lock()
+            _PREDICT_KEY_LOCKS[lock_key] = lock
+        return lock
+
 # CORS middleware configuration
 
 app.add_middleware(
@@ -108,19 +165,12 @@ app.add_middleware(
     CORSMiddleware,
 
     allow_origins=[
-
-        "http://localhost:5173",
-
-        "http://127.0.0.1:5173",
-
-        "http://localhost:3000",
-
-        "http://127.0.0.1:3000",
-
-        "http://localhost:8000",
-
-        "http://127.0.0.1:8000",
-
+        origin.strip()
+        for origin in os.getenv(
+            "CORS_ORIGINS",
+            "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8080,http://127.0.0.1:8080,http://localhost:3000,http://127.0.0.1:3000,http://localhost:8000,http://127.0.0.1:8000"
+        ).split(",")
+        if origin.strip()
     ],
 
     allow_credentials=True,
@@ -132,10 +182,25 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def log_requests_and_errors(request: Request, call_next):
+    t0 = time.perf_counter()
+    try:
+        response = await call_next(request)
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if response.status_code >= 500:
+            app_logger.error("%s %s -> %s (%.2f ms)", request.method, request.url.path, response.status_code, duration_ms)
+        return response
+    except Exception as exc:
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        app_logger.exception("Unhandled error on %s %s (%.2f ms): %s", request.method, request.url.path, duration_ms, exc)
+        raise
+
+
 
 # Static file serving for uploads (enables direct image inspection & thumbnail preview in UI)
 
-app.mount("/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
+# Uploaded images are served through an authenticated endpoint.
 
 
 
@@ -308,102 +373,298 @@ require_ml_or_admin = require_role(["ml_engineer", "admin"])
 
 
 # ---- Helper: Image Preprocessing Pipeline ----------------
+MIN_IMAGE_DIM = 64
+MAX_IMAGE_DIM = 8192
+ALLOWED_PIL_FORMATS = {"JPEG", "PNG", "WEBP"}
 
-def process_and_save_image(raw_bytes: bytes, filename: str = "upload.jpg"):
 
+def process_and_save_image(raw_bytes: bytes, filename: str = "upload.jpg", target_dir: Path | None = None):
     """
-
-    Standardized DermAI preprocessing:
-
-    1. EXIF orientation transpose & RGB conversion
-
-    2. Save raw/original image safely
-
-    3. Resize maintaining aspect ratio & pad to 224x224 RGB canvas
-
-    4. Save preprocessed image as PNG for deterministic downstream AI model input
-
+    Standardized DermAI display preprocessing:
+    1. Validate size (<= 10 MB), decode & verify actual image content (JPEG/PNG/WEBP),
+       check resolution bounds (64x64 to 8192x8192) and decompression-bomb safety
+    2. EXIF orientation transpose & RGB conversion
+    3. Save raw/original image safely
+    4. Resize maintaining aspect ratio & pad to 224x224 RGB canvas
+    5. Save preprocessed image as PNG for deterministic UI/display inspection
     """
-
     if not raw_bytes or len(raw_bytes) > 10 * 1024 * 1024:
-
         raise HTTPException(status_code=400, detail="Image must be non-empty and at most 10 MB")
 
-
+    out_dir = Path(target_dir).resolve() if target_dir is not None else UPLOAD_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     unique_id = uuid.uuid4().hex
-
     orig_ext = Path(filename).suffix.lower() if filename else ".jpg"
-
     if orig_ext not in {".jpg", ".jpeg", ".png", ".webp"}:
-
         orig_ext = ".jpg"
 
-
-
     original_name = f"{unique_id}_original{orig_ext}"
-
     processed_name = f"{unique_id}_preprocessed.png"
-
-    original_path = UPLOAD_DIR / original_name
-
-    processed_path = UPLOAD_DIR / processed_name
-
-
+    original_path = out_dir / original_name
+    processed_path = out_dir / processed_name
 
     try:
+        # 1. Verify actual image integrity before reading EXIF metadata or decoding pixels
+        with Image.open(BytesIO(raw_bytes)) as verify_im:
+            detected_format = (verify_im.format or "").upper()
+            if detected_format not in ALLOWED_PIL_FORMATS:
+                raise HTTPException(
+                    status_code=415,
+                    detail=f"Unsupported image content format '{detected_format}'. Upload a valid JPEG, PNG, or WEBP image.",
+                )
+            verify_im.verify()
 
-        from io import BytesIO
+        with Image.open(BytesIO(raw_bytes)) as meta_im:
+            w, h, orientation = read_exif_oriented_size(meta_im)
 
+        if w < MIN_IMAGE_DIM or h < MIN_IMAGE_DIM:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Image resolution {w}x{h} is below minimum {MIN_IMAGE_DIM}x{MIN_IMAGE_DIM} pixels.",
+            )
+        if w > MAX_IMAGE_DIM or h > MAX_IMAGE_DIM:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Image resolution {w}x{h} exceeds maximum {MAX_IMAGE_DIM}x{MAX_IMAGE_DIM} pixels.",
+            )
+
+        ext_by_format = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".png"}
+        orig_ext = ext_by_format.get(detected_format, orig_ext)
+        original_name = f"{unique_id}_original{orig_ext}"
+        original_path = out_dir / original_name
+
+        # 2. Preserve original uploaded bytes directly when JPEG/PNG and no EXIF rotation is needed
+        #    (avoids costly full-res PNG optimize=True re-encoding & extra 12MP RGB buffers).
+        #    For WEBP (or rotated uploads), persist lossless PNG (<=10MB, JPEG fallback) so
+        #    private Supabase Storage (image/jpeg, image/png) accepts the stored artifact cleanly.
+        if orientation == 1 and detected_format in {"JPEG", "PNG"}:
+            original_path.write_bytes(raw_bytes)
+        else:
+            with Image.open(BytesIO(raw_bytes)) as rot_im:
+                transposed = ImageOps.exif_transpose(rot_im) if orientation != 1 else rot_im
+                if detected_format == "JPEG" and transposed.mode != "RGB":
+                    save_im = transposed.convert("RGB")
+                elif transposed.mode not in ("RGB", "RGBA"):
+                    save_im = transposed.convert("RGB")
+                else:
+                    save_im = transposed
+                target_save_fmt = "JPEG" if detected_format == "JPEG" else "PNG"
+                if target_save_fmt == "PNG":
+                    save_im.save(original_path, format="PNG", compress_level=2)
+                else:
+                    save_im.save(original_path, format="JPEG", quality=92)
+                if original_path.stat().st_size > 10 * 1024 * 1024:
+                    rgb_fallback = save_im if save_im.mode == "RGB" else save_im.convert("RGB")
+                    original_name = f"{unique_id}_original.jpg"
+                    original_path.unlink(missing_ok=True)
+                    original_path = out_dir / original_name
+                    for q in (92, 86, 78, 70):
+                        rgb_fallback.save(original_path, format="JPEG", quality=q)
+                        if original_path.stat().st_size <= 10 * 1024 * 1024:
+                            break
+                    if rgb_fallback is not save_im:
+                        rgb_fallback.close()
+                    if original_path.stat().st_size > 10 * 1024 * 1024:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="Processed image exceeds the 10 MB storage object limit. Please upload a more compressed image.",
+                        )
+                if save_im is not transposed:
+                    save_im.close()
+                if transposed is not rot_im:
+                    transposed.close()
+
+        # 3. Generate 224x224 preprocessed thumbnail using bounded draft + in-place resize (no .copy())
         with Image.open(BytesIO(raw_bytes)) as im:
-
-            # Step 1: Correct EXIF orientation and ensure 3-channel RGB
-
-            im = ImageOps.exif_transpose(im).convert("RGB")
-
-            im.save(original_path, quality=95)
-
-
-
-            # Step 2: Thumbnail resize keeping proportions
-
-            im_copy = im.copy()
-
-            im_copy.thumbnail((224, 224), Image.Resampling.LANCZOS)
-
-
-
-            # Step 3: Centered padding on 224x224 white canvas
+            if detected_format == "JPEG" and max(w, h) > 512:
+                try:
+                    im.draft("RGB", (512, 512))
+                except Exception:
+                    pass
+            transposed = ImageOps.exif_transpose(im) if orientation != 1 else im
+            rgb_im = transposed if transposed.mode == "RGB" else transposed.convert("RGB")
+            if rgb_im is transposed:
+                rgb_im.load()
+            rgb_im.thumbnail((224, 224), Image.Resampling.LANCZOS)
 
             canvas = Image.new("RGB", (224, 224), "white")
+            paste_x = (224 - rgb_im.width) // 2
+            paste_y = (224 - rgb_im.height) // 2
+            canvas.paste(rgb_im, (paste_x, paste_y))
+            canvas.save(processed_path, format="PNG", compress_level=3)
+            canvas.close()
+            if rgb_im is not transposed:
+                rgb_im.close()
+            if transposed is not im:
+                transposed.close()
 
-            paste_x = (224 - im_copy.width) // 2
-
-            paste_y = (224 - im_copy.height) // 2
-
-            canvas.paste(im_copy, (paste_x, paste_y))
-
-            canvas.save(processed_path, format="PNG")
-
-    except (UnidentifiedImageError, OSError) as e:
-
+    except HTTPException:
+        for fp in (original_path, processed_path):
+            if fp.exists():
+                fp.unlink(missing_ok=True)
+        raise
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError, ValueError) as e:
+        for fp in (original_path, processed_path):
+            if fp.exists():
+                fp.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=f"The uploaded file is not a valid image: {e}")
-
-
+    finally:
+        release_memory()
 
     return original_name, processed_name
 
 
+def _current_inference_telemetry() -> dict:
+    """Return inference telemetry without eagerly importing PyTorch at API boot."""
+    ai_mod = sys.modules.get("backend.app.ai_model") or sys.modules.get("app.ai_model")
+    if ai_mod is not None:
+        return ai_mod.get_inference_telemetry()
 
+    default_ckpt = Path(__file__).resolve().parents[2] / "training" / "outputs" / "efficientnet_b0_best.pth"
+    ckpt_path = Path(os.getenv("MODEL_CHECKPOINT_PATH", str(default_ckpt)))
+    return {
+        "model_loaded": False,
+        "model_name": "EfficientNet-B0",
+        "model_version": "1.0.0-efficientnet_b0_best",
+        "checkpoint_exists": ckpt_path.is_file(),
+        "total_inferences": 0,
+        "avg_inference_ms": None,
+        "last_inference_ms": None,
+    }
+
+
+def process_case_image(raw_bytes: bytes, filename: str = "upload.jpg") -> dict:
+    """
+    Executes full pipeline for case image upload:
+    1. Standard display preprocessing (process_and_save_image)
+    2. Algorithmic Image Quality Assessment (assess_image_quality)
+    3. Experimental Lesion Localization (detect_lesion)
+    4. Persists all generated artifacts into private cloud storage when configured
+    """
+    from .iqa import assess_image_quality
+    from .lesion_detector import detect_lesion
+
+    backend = get_storage_backend()
+    if backend == "local":
+        original_name, processed_name = process_and_save_image(raw_bytes, filename, target_dir=UPLOAD_DIR)
+        raw_bytes = b""
+        orig_path = UPLOAD_DIR / original_name
+        iqa_result = assess_image_quality(orig_path)
+        release_memory()
+        loc_result = detect_lesion(
+            orig_path,
+            output_dir=UPLOAD_DIR,
+            base_filename=Path(original_name).stem,
+        )
+        release_memory()
+        return {
+            "original_name": original_name,
+            "processed_name": processed_name,
+            "iqa": iqa_result,
+            "localization": loc_result,
+        }
+
+    # Persistent cloud storage mode (Supabase Private Bucket): process inside temp dir & upload atomically
+    uploaded_keys: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="dermai_proc_") as tmp_dir_str:
+        work_dir = Path(tmp_dir_str)
+        original_name, processed_name = process_and_save_image(raw_bytes, filename, target_dir=work_dir)
+        raw_bytes = b""
+        orig_path = work_dir / original_name
+        proc_path = work_dir / processed_name
+
+        iqa_result = assess_image_quality(orig_path)
+        release_memory()
+        loc_result = detect_lesion(
+            orig_path,
+            output_dir=work_dir,
+            base_filename=Path(original_name).stem,
+        )
+        release_memory()
+
+        artifacts_to_upload: list[tuple[Path, str]] = [
+            (orig_path, original_name),
+            (proc_path, processed_name),
+        ]
+        for key in ("mask_filename", "overlay_filename", "roi_filename"):
+            fname = loc_result.get(key)
+            if fname:
+                artifacts_to_upload.append((work_dir / fname, fname))
+
+        try:
+            for artifact_path, artifact_name in artifacts_to_upload:
+                save_file_from_path(artifact_path, artifact_name)
+                uploaded_keys.append(artifact_name)
+        except Exception:
+            if uploaded_keys:
+                delete_stored_files(uploaded_keys, UPLOAD_DIR)
+            raise
+        finally:
+            release_memory()
+
+    return {
+        "original_name": original_name,
+        "processed_name": processed_name,
+        "iqa": iqa_result,
+        "localization": loc_result,
+    }
 
 
 # ---- Health -----------------------------------------------
 
+def create_notification(
+    db: Session,
+    user_id: int,
+    event_type: str,
+    title: str,
+    message: str,
+    case_id: int | None = None,
+):
+    try:
+        notif = Notification(
+            user_id=user_id,
+            case_id=case_id,
+            event_type=event_type,
+            title=title[:160],
+            message=message,
+            is_read=False,
+        )
+        db.add(notif)
+        db.commit()
+    except Exception:
+        db.rollback()
+
+
 @app.get("/health")
-
 def health():
-
-    return {"status": "ok", "service": "DermAI API", "version": "1.0.0"}
+    telemetry = _current_inference_telemetry()
+    if telemetry["model_loaded"]:
+        model_readiness = "loaded"
+    elif telemetry["checkpoint_exists"]:
+        model_readiness = "ready_on_disk"
+    elif os.getenv("MODEL_CHECKPOINT_URL", "").strip():
+        model_readiness = "remote_configured"
+    else:
+        model_readiness = "checkpoint_missing"
+    db_info = get_database_backend_info()
+    storage_info = get_storage_info(UPLOAD_DIR)
+    return {
+        "status": "ok",
+        "api_ready": True,
+        "service": "DermAI API",
+        "version": "1.0.0",
+        "database_backend": db_info["backend"],
+        "storage_backend": storage_info["storage_backend"],
+        "model_ready": telemetry["model_loaded"] or telemetry["checkpoint_exists"],
+        "model_readiness": model_readiness,
+        "model_loaded": telemetry["model_loaded"],
+        "model_version": telemetry["model_version"],
+        "checkpoint_exists": telemetry["checkpoint_exists"],
+        "total_inferences": telemetry["total_inferences"],
+        "avg_inference_ms": telemetry["avg_inference_ms"],
+        "last_inference_ms": telemetry["last_inference_ms"],
+    }
 
 
 
@@ -840,25 +1101,64 @@ async def create_case(
 
 
 
+    uploaded_names: list[str] = []
     if image_file:
 
         raw = await image_file.read()
 
-        orig_name, proc_name = process_and_save_image(raw, getattr(image_file, "filename", "upload.jpg"))
+        img_info = process_case_image(raw, getattr(image_file, "filename", "upload.jpg"))
 
-        case.image_filename = orig_name
+        case.image_filename = img_info["original_name"]
 
-        case.processed_filename = proc_name
+        case.processed_filename = img_info["processed_name"]
 
-        case.image_quality_status = "preprocessed"
+        case.image_quality_status = img_info["iqa"]["overall_quality"]
 
+        case.image_quality_details = img_info["iqa"]
 
+        case.localization_status = img_info["localization"]["localization_status"]
 
-    db.add(case)
+        case.localization_method = img_info["localization"].get("localization_method")
 
-    db.commit()
+        case.localization_failure_reason = img_info["localization"].get("failure_reason")
 
-    db.refresh(case)
+        case.lesion_bbox = img_info["localization"]["bbox"]
+
+        case.mask_filename = img_info["localization"]["mask_filename"]
+
+        case.overlay_filename = img_info["localization"]["overlay_filename"]
+
+        case.roi_filename = img_info["localization"]["roi_filename"]
+
+        uploaded_names = [
+            name for name in (
+                case.image_filename,
+                case.processed_filename,
+                case.mask_filename,
+                case.overlay_filename,
+                case.roi_filename,
+            ) if name
+        ]
+
+    try:
+        db.add(case)
+        db.commit()
+        db.refresh(case)
+    except Exception:
+        db.rollback()
+        if uploaded_names:
+            delete_stored_files(uploaded_names, UPLOAD_DIR)
+        raise
+
+    if case.image_quality_status == "poor":
+        create_notification(
+            db,
+            user_id=user.id,
+            case_id=case.id,
+            event_type="poor_image_quality",
+            title=f"Low Image Quality Detected (Case #{case.id})",
+            message="The uploaded photo for this case was flagged as poor visual quality (blur, exposure, or contrast). Consider retaking a clearer photo.",
+        )
 
     record_audit(
 
@@ -910,9 +1210,14 @@ def get_case(case_id: int, db: Session = Depends(get_db), user: User = Depends(c
 
 
 
-    # Strict privacy requirement: Patients can NEVER view another patient's private case
-
-    if user.clean_role not in {"clinician", "admin"} and case.owner_id != user.id:
+    # Strict privacy requirement: Patients can only view own cases; clinicians only assigned cases
+    if user.clean_role == "clinician":
+        if case.assigned_clinician_id != user.id:
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden: You are not assigned to this case.",
+            )
+    elif user.clean_role != "admin" and case.owner_id != user.id:
 
         raise HTTPException(
 
@@ -942,6 +1247,51 @@ def get_case(case_id: int, db: Session = Depends(get_db), user: User = Depends(c
 
 
 
+@app.patch("/cases/{case_id}", response_model=CaseOut)
+def update_case(
+    case_id: int,
+    payload: CaseUpdate,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    case = db.query(Case).filter(Case.id == case_id).first()
+    if not case:
+        raise HTTPException(status_code=404, detail="Case not found")
+
+    is_assigned_clinician = (
+        user.clean_role == "clinician" and case.assigned_clinician_id == user.id
+    )
+    if case.owner_id != user.id and user.clean_role != "admin" and not is_assigned_clinician:
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: You can only update your own cases.",
+        )
+
+    if payload.title is not None:
+        clean_title = payload.title.strip()
+        if not clean_title:
+            raise HTTPException(status_code=400, detail="Case title cannot be empty.")
+        if len(clean_title) > 160:
+            raise HTTPException(status_code=400, detail="Case title must be at most 160 characters.")
+        case.title = clean_title
+
+    new_notes = payload.notes if payload.notes is not None else payload.patient_notes
+    if new_notes is not None:
+        case.notes = new_notes.strip()
+
+    db.commit()
+    db.refresh(case)
+    record_audit(
+        db,
+        "CASE_UPDATED",
+        f"Case ID {case_id} updated",
+        user=user,
+        request=request,
+    )
+    return case
+
+
 # ---- Cases: Retrieve Saved AI Prediction ------------------
 
 @app.get("/cases/{case_id}/prediction")
@@ -968,9 +1318,11 @@ def get_case_prediction(
 
 
 
-    # Only the case owner or an administrator can access its prediction
-
-    if case.owner_id != user.id and user.clean_role != "admin":
+    # Case owner, administrator, or assigned clinician can access its prediction
+    is_assigned_clinician = (
+        user.clean_role == "clinician" and case.assigned_clinician_id == user.id
+    )
+    if case.owner_id != user.id and user.clean_role != "admin" and not is_assigned_clinician:
 
         raise HTTPException(
 
@@ -1014,6 +1366,10 @@ def get_case_prediction(
 
             "model_name": prediction.model_name,
 
+            "model_version": prediction.model_version or MODEL_VERSION_ID,
+
+            "image_version": prediction.image_version,
+
             "predicted_class": prediction.predicted_class,
 
             "confidence": prediction.confidence,
@@ -1052,31 +1408,21 @@ def delete_case(case_id: int, request: Request, db: Session = Depends(get_db), u
 
 
 
-    if case.image_filename:
+    files_to_remove = [
+        case.image_filename,
+        case.processed_filename,
+        case.mask_filename,
+        case.overlay_filename,
+        case.roi_filename,
+    ]
 
-        try:
-
-            (UPLOAD_DIR / case.image_filename).unlink(missing_ok=True)
-
-        except Exception:
-
-            pass
-
-    if case.processed_filename:
-
-        try:
-
-            (UPLOAD_DIR / case.processed_filename).unlink(missing_ok=True)
-
-        except Exception:
-
-            pass
-
-
-
+    db.query(Prediction).filter(Prediction.case_id == case.id).delete()
+    db.query(Notification).filter(Notification.case_id == case.id).delete()
     db.delete(case)
 
     db.commit()
+
+    delete_stored_files(files_to_remove, UPLOAD_DIR)
 
     record_audit(
 
@@ -1136,21 +1482,84 @@ async def upload_image(
 
 
 
-    raw = await image.read()
+    async with _get_heavy_semaphore():
+        raw = await image.read()
+        if not raw or len(raw) > 10 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="Image must be non-empty and at most 10 MB")
+        app_logger.info("POST /cases/%s/image start: bytes=%d content_type=%s", case_id, len(raw), image.content_type)
 
-    orig_name, proc_name = process_and_save_image(raw, image.filename or "upload.jpg")
+        img_info = process_case_image(raw, image.filename or "upload.jpg")
+        del raw
+        release_memory()
+    app_logger.info(
+        "POST /cases/%s/image processed: quality=%s loc=%s",
+        case_id,
+        img_info["iqa"]["overall_quality"],
+        img_info["localization"]["localization_status"],
+    )
 
 
 
-    case.image_filename = orig_name
+    old_filenames = [
+        case.image_filename,
+        case.processed_filename,
+        case.mask_filename,
+        case.overlay_filename,
+        case.roi_filename,
+    ]
 
-    case.processed_filename = proc_name
+    case.image_filename = img_info["original_name"]
 
-    case.image_quality_status = "preprocessed"
+    case.processed_filename = img_info["processed_name"]
 
-    db.commit()
+    case.image_quality_status = img_info["iqa"]["overall_quality"]
 
-    db.refresh(case)
+    case.image_quality_details = img_info["iqa"]
+
+    case.localization_status = img_info["localization"]["localization_status"]
+
+    case.localization_method = img_info["localization"].get("localization_method")
+
+    case.localization_failure_reason = img_info["localization"].get("failure_reason")
+
+    case.lesion_bbox = img_info["localization"]["bbox"]
+
+    case.mask_filename = img_info["localization"]["mask_filename"]
+
+    case.overlay_filename = img_info["localization"]["overlay_filename"]
+
+    case.roi_filename = img_info["localization"]["roi_filename"]
+
+    new_filenames = [
+        name for name in (
+            case.image_filename,
+            case.processed_filename,
+            case.mask_filename,
+            case.overlay_filename,
+            case.roi_filename,
+        ) if name
+    ]
+
+    try:
+        db.commit()
+        db.refresh(case)
+    except Exception:
+        db.rollback()
+        delete_stored_files(new_filenames, UPLOAD_DIR)
+        raise
+
+    # Remove replaced artifacts after commit succeeds
+    delete_stored_files(old_filenames, UPLOAD_DIR)
+
+    if case.image_quality_status == "poor":
+        create_notification(
+            db,
+            user_id=case.owner_id,
+            case_id=case.id,
+            event_type="poor_image_quality",
+            title=f"Low Image Quality Detected (Case #{case.id})",
+            message="Uploaded image quality was assessed as poor. A clearer photo may improve research analysis.",
+        )
 
     record_audit(
 
@@ -1193,6 +1602,8 @@ def clinician_list_cases(
 ):
 
     q = db.query(Case)
+    if clinician.clean_role == "clinician":
+        q = q.filter(Case.assigned_clinician_id == clinician.id)
 
     if clinical_status and clinical_status != "all":
 
@@ -1228,6 +1639,12 @@ def clinician_get_case(
 
         raise HTTPException(status_code=404, detail="Case not found")
 
+    if clinician.clean_role == "clinician" and case.assigned_clinician_id != clinician.id:
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: You are not assigned to this case.",
+        )
+
     return case
 
 
@@ -1256,7 +1673,11 @@ def clinician_review_case(
 
         raise HTTPException(status_code=404, detail="Case not found")
 
-
+    if clinician.clean_role == "clinician" and case.assigned_clinician_id != clinician.id:
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden: You are not assigned to this case.",
+        )
 
     valid_statuses = {
 
@@ -1312,6 +1733,15 @@ def clinician_review_case(
 
         request=request,
 
+    )
+
+    create_notification(
+        db,
+        user_id=case.owner_id,
+        case_id=case.id,
+        event_type="clinician_review_completed",
+        title=f"Clinician Review Completed (Case #{case.id})",
+        message=f"Review status updated to '{case.clinical_status}' by {clinician.full_name}.",
     )
 
     return case
@@ -1562,7 +1992,6 @@ def researcher_list_anonymized_cases(
 
                 has_image=bool(c.image_filename),
 
-                raw_image_url=f"/uploads/{c.image_filename}" if c.image_filename else None,
 
                 preprocessed_image_url=f"/uploads/{c.processed_filename}" if c.processed_filename else None,
 
@@ -1718,11 +2147,18 @@ def ml_experiments_list(
         comparison = json.load(stream)
 
     results = []
+    recommended_key = (comparison.get("recommended_baseline") or {}).get("key", "baseline")
 
-    for key, display_name in [
-        ("baseline", "EfficientNet-B0 Baseline"),
-        ("experiment1", "Experiment 1"),
-    ]:
+    # Ordered list of (json_key, display_name, backbone_tag, is_new_arch)
+    experiment_registry = [
+        ("baseline",     "EfficientNet-B0 Baseline",          "EfficientNet-B0",      False),
+        ("mobilenet_v3", "MobileNet-V3-Large (5-Epoch)",      "MobileNet-V3-Large",   True),
+        ("swin_t",       "Swin-T Vision Transformer (Frozen)", "Swin-T (Transformer)", True),
+        ("ensemble",     "Validation-Weighted Soft Ensemble", "EffNet-B0 + MV3 + Swin-T", True),
+        ("resnet50",     "ResNet-50",                         "ResNet-50",            True),
+    ]
+
+    for key, display_name, backbone_tag, is_new_arch in experiment_registry:
         result = comparison.get(key)
 
         if not isinstance(result, dict):
@@ -1731,23 +2167,61 @@ def ml_experiments_list(
         results.append({
             "experiment_id": key,
             "model_architecture": display_name,
-            "backbone": (
-                "EfficientNet-B0"
-                if key == "baseline"
-                else "See training configuration"
-            ),
-            "status": "Evaluated",
+            "backbone": backbone_tag,
+            "new_architecture": is_new_arch,
+            "recommended_baseline": key == recommended_key,
+            "status": result.get("status", "Evaluated"),
+            "status_note": result.get("reason"),
             "target_resolution": "224x224x3",
             "purpose": "PAD-UFES-20 skin lesion classification",
             "training_dataset": "PAD-UFES-20",
             "ethics_approval": "Not independently verified",
+            "training_epochs": result.get("training_epochs"),
+            "best_epoch": result.get("best_epoch"),
+            "val_accuracy": result.get("val_accuracy"),
+            "val_macro_f1": result.get("val_macro_f1"),
             "test_images": result.get("test_images"),
             "accuracy": result.get("accuracy"),
+            "balanced_accuracy": result.get("balanced_accuracy"),
+            "macro_precision": result.get("macro_precision"),
+            "macro_recall": result.get("macro_recall"),
             "macro_f1": result.get("macro_f1"),
             "weighted_f1": result.get("weighted_f1"),
+            "mcc": result.get("mcc"),
+            "roc_auc_ovr_macro": result.get("roc_auc_ovr_macro"),
+            "roc_auc_ovr_weighted": result.get("roc_auc_ovr_weighted"),
+            "latency_ms_per_image": result.get("latency_ms_per_image"),
+            "num_parameters": result.get("num_parameters"),
+            "checkpoint_size_mb": result.get("checkpoint_size_mb"),
         })
 
     return results
+
+
+@app.get("/ml/artifacts/{artifact_name}")
+def ml_evaluation_artifact(
+    artifact_name: str,
+    ml_eng: User = Depends(require_ml_or_admin),
+):
+    outputs_root = Path(__file__).resolve().parents[2] / "training" / "outputs"
+    allowed_artifacts = {
+        "comparison_chart": outputs_root / "model_comparison" / "architecture_comparison_chart.png",
+        "eff_confusion_matrix": outputs_root / "model_comparison" / "efficientnet_b0_confusion_matrix.png",
+        "mv3_confusion_matrix": outputs_root / "model_comparison" / "mobilenet_v3_confusion_matrix.png",
+        "eff_roc_curves": outputs_root / "model_comparison" / "efficientnet_b0_roc_curves.png",
+        "mv3_roc_curves": outputs_root / "model_comparison" / "mobilenet_v3_roc_curves.png",
+        "mv3_training_curves": outputs_root / "mobilenet_v3_5epoch" / "mobilenet_v3_5epoch_curves.png",
+        "exp1_training_curves": outputs_root / "experiment1" / "experiment1_training_curves.png",
+        "swin_t_confusion_matrix": outputs_root / "model_comparison" / "swin_t_confusion_matrix.png",
+        "swin_t_roc_curves": outputs_root / "model_comparison" / "swin_t_roc_curves.png",
+        "swin_t_training_curves": outputs_root / "swin_t" / "swin_t_curves.png",
+        "ensemble_confusion_matrix": outputs_root / "model_comparison" / "ensemble_confusion_matrix.png",
+        "ensemble_roc_curves": outputs_root / "model_comparison" / "ensemble_roc_curves.png",
+    }
+    target = allowed_artifacts.get(artifact_name)
+    if target is None or not target.is_file():
+        raise HTTPException(status_code=404, detail="ML evaluation artifact not found.")
+    return FileResponse(path=str(target), media_type="image/png", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/ml/metrics")
@@ -2179,48 +2653,38 @@ def admin_system_health(
 
 ):
 
-    # Compute uploads directory size
+    from sqlalchemy import text
 
-    upload_bytes = 0
+    db_connected = False
+    try:
+        db.execute(text("SELECT 1"))
+        db_connected = True
+    except Exception:
+        db_connected = False
 
-    file_count = 0
+    db_info = get_database_backend_info()
+    storage_info = get_storage_info(UPLOAD_DIR)
+    telemetry = _current_inference_telemetry()
 
-    if UPLOAD_DIR.exists():
-
-        for p in UPLOAD_DIR.glob("*"):
-
-            if p.is_file():
-
-                upload_bytes += p.stat().st_size
-
-                file_count += 1
-
-
+    db_label = (
+        "Supabase PostgreSQL (TLS)"
+        if db_info["backend"] == "postgresql"
+        else "SQLite (WAL enabled)"
+    )
 
     return {
-
-        "status": "healthy",
-
+        "status": "healthy" if db_connected else "degraded",
         "api_version": "1.0.0",
-
-        "environment": "Development / Research Prototype",
-
-        "database": "SQLite (WAL enabled)",
-
-        "database_connected": True,
-
-        "storage_uploads_path": str(UPLOAD_DIR),
-
-        "storage_total_files": file_count,
-
-        "storage_used_bytes": upload_bytes,
-
-        "storage_used_mb": round(upload_bytes / (1024 * 1024), 2),
-
+        "environment": os.getenv("APP_ENV", "development"),
+        "database": db_label,
+        "database_connected": db_connected,
+        "database_persistent": db_info["persistent"],
+        "database_tls_enforced": db_info["tls_enforced"],
+        "database_session_pooler": db_info["session_pooler"],
+        **storage_info,
         "supported_roles": ["patient", "clinician", "researcher", "ml_engineer", "admin"],
-
         "medical_safety_guardrails": "Enforced: No unvalidated clinical predictions",
-
+        "ai_telemetry": telemetry,
     }
 
 
@@ -2240,6 +2704,62 @@ def admin_list_cases(
     """Platform-wide case access strictly restricted to authorized administrators."""
 
     return db.query(Case).order_by(Case.created_at.desc()).all()
+
+
+@app.patch("/admin/cases/{case_id}/assign", response_model=CaseOut)
+def admin_assign_case(
+    case_id: int,
+    payload: CaseAssignmentUpdate,
+    request: Request,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    case = db.query(Case).filter(Case.id == case_id).first()
+    if not case:
+        raise HTTPException(status_code=404, detail="Case not found")
+
+    prev_clinician_id = case.assigned_clinician_id
+
+    if payload.clinician_id is None:
+        case.assigned_clinician_id = None
+        db.commit()
+        db.refresh(case)
+        record_audit(
+            db,
+            "CASE_UNASSIGNED",
+            f"Admin unassigned case ID {case_id} (previous clinician ID: {prev_clinician_id})",
+            user=admin,
+            request=request,
+        )
+        return case
+
+    target_clinician = db.query(User).filter(User.id == payload.clinician_id).first()
+    if not target_clinician:
+        raise HTTPException(status_code=404, detail="Target clinician user not found")
+
+    if target_clinician.clean_role != "clinician":
+        raise HTTPException(
+            status_code=400,
+            detail=f"User {target_clinician.email} does not have the clinician role.",
+        )
+
+    if not target_clinician.is_active:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Clinician {target_clinician.email} is inactive and cannot be assigned cases.",
+        )
+
+    case.assigned_clinician_id = target_clinician.id
+    db.commit()
+    db.refresh(case)
+    record_audit(
+        db,
+        "CASE_ASSIGNED",
+        f"Admin assigned case ID {case_id} to clinician {target_clinician.email} (ID: {target_clinician.id}, previous: {prev_clinician_id})",
+        user=admin,
+        request=request,
+    )
+    return case
 
 
 
@@ -2269,6 +2789,40 @@ def admin_get_storage(
 
 
 
+def _prediction_response_from_row(record: Prediction, case: Case, deduplicated: bool = False) -> dict:
+    probs = dict(record.class_probabilities or {})
+    top_predictions = [
+        {"class": cls_name, "probability": prob}
+        for cls_name, prob in sorted(probs.items(), key=lambda kv: kv[1], reverse=True)[:3]
+    ]
+    payload = {
+        "model": record.model_name,
+        "model_version": record.model_version or MODEL_VERSION_ID,
+        "image_version": record.image_version,
+        "predicted_class": record.predicted_class,
+        "confidence": record.confidence,
+        "class_probabilities": probs,
+        "top_predictions": top_predictions,
+        "device": "cpu",
+        "research_notice": (
+            "Experimental research prediction only. "
+            "Not intended for clinical diagnosis."
+        ),
+        "prediction_id": record.id,
+        "case_id": case.id,
+        "created_at": record.created_at.isoformat(),
+        "deduplicated": deduplicated,
+    }
+    if case.image_quality_status == "poor":
+        payload["quality_warning"] = (
+            "Notice: The uploaded image was assessed as having poor visual quality (e.g., blur, poor exposure, or low contrast). "
+            "Predictions should be interpreted with extreme caution. A clearer photo is recommended."
+        )
+        if case.image_quality_details:
+            payload["quality_details"] = case.image_quality_details
+    return payload
+
+
 @app.post("/predict")
 
 async def predict_image(
@@ -2276,6 +2830,12 @@ async def predict_image(
     image: UploadFile = File(...),
 
     case_id: int = Form(...),
+
+    idempotency_key: str | None = Form(None),
+
+    force_reanalyze: bool = Form(False),
+
+    request: Request = None,
 
     user: User = Depends(current_user),
 
@@ -2307,36 +2867,7 @@ async def predict_image(
 
 
 
-    raw_bytes = await image.read()
-
-
-
-    if not raw_bytes:
-
-        raise HTTPException(
-
-            status_code=400,
-
-            detail="Uploaded image is empty.",
-
-        )
-
-
-
-    if len(raw_bytes) > 10 * 1024 * 1024:
-
-        raise HTTPException(
-
-            status_code=400,
-
-            detail="Image size must not exceed 10 MB.",
-
-        )
-
-
-
-    # Verify that this case belongs to the logged-in user
-
+    # Verify that this case belongs to the logged-in user before heavy reads/inference
     case = db.query(Case).filter(
 
         Case.id == case_id,
@@ -2357,91 +2888,169 @@ async def predict_image(
 
         )
 
+    header_idem = request.headers.get("X-Idempotency-Key") if request else None
+    raw_idem = (idempotency_key or header_idem or "").strip()
+    clean_idem = raw_idem[:128] if raw_idem else None
 
+    async with _get_heavy_semaphore():
+        raw_bytes = await image.read()
 
-    try:
+        if not raw_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded image is empty.",
+            )
 
-        result = predict_skin_image(raw_bytes)
+        if len(raw_bytes) > 10 * 1024 * 1024:
+            raise HTTPException(
+                status_code=400,
+                detail="Image size must not exceed 10 MB.",
+            )
 
-
-
-        prediction_record = Prediction(
-
-            case_id=case.id,
-
-            user_id=user.id,
-
-            model_name=result["model"],
-
-            predicted_class=result["predicted_class"],
-
-            confidence=result["confidence"],
-
-            class_probabilities=result["class_probabilities"],
-
+        image_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        upload_label = Path(image.filename or "upload").name[:64]
+        image_version = f"{case.image_filename or 'direct'}:{upload_label}:{image_sha256[:16]}"
+        model_ver = MODEL_VERSION_ID
+        lock_key = (
+            f"idem:{case.id}:{image_version}:{model_ver}:{clean_idem}"
+            if clean_idem
+            else f"ver:{case.id}:{image_version}:{model_ver}"
         )
 
+        with _get_predict_key_lock(lock_key):
+            try:
+                if not force_reanalyze:
+                    existing_pred = None
+                    if clean_idem:
+                        existing_pred = (
+                            db.query(Prediction)
+                            .filter(
+                                Prediction.case_id == case.id,
+                                Prediction.idempotency_key == clean_idem,
+                                Prediction.image_version == image_version,
+                                Prediction.model_version == model_ver,
+                            )
+                            .order_by(Prediction.id.desc())
+                            .first()
+                        )
+                    if existing_pred is None:
+                        existing_pred = (
+                            db.query(Prediction)
+                            .filter(
+                                Prediction.case_id == case.id,
+                                Prediction.image_version == image_version,
+                                Prediction.model_version == model_ver,
+                            )
+                            .order_by(Prediction.id.desc())
+                            .first()
+                        )
+                    if existing_pred is not None:
+                        app_logger.info(
+                            "POST /predict idempotent cache hit: case_id=%s prediction_id=%s",
+                            case.id,
+                            existing_pred.id,
+                        )
+                        return _prediction_response_from_row(existing_pred, case, deduplicated=True)
 
+                from .ai_model import MODEL_VERSION, predict_skin_image
 
-        db.add(prediction_record)
+                app_logger.info(
+                    "POST /predict start: case_id=%s bytes=%d content_type=%s",
+                    case_id,
+                    len(raw_bytes),
+                    image.content_type,
+                )
+                result = predict_skin_image(raw_bytes)
+                del raw_bytes
+                release_memory()
 
-        db.commit()
+                active_model_ver = result.get("model_version") or MODEL_VERSION
+                prediction_record = Prediction(
+                    case_id=case.id,
+                    user_id=user.id,
+                    model_name=result["model"],
+                    model_version=active_model_ver,
+                    image_version=image_version,
+                    idempotency_key=None if force_reanalyze else clean_idem,
+                    predicted_class=result["predicted_class"],
+                    confidence=result["confidence"],
+                    class_probabilities=result["class_probabilities"],
+                )
 
-        db.refresh(prediction_record)
+                try:
+                    db.add(prediction_record)
+                    db.commit()
+                    db.refresh(prediction_record)
+                except IntegrityError:
+                    db.rollback()
+                    if clean_idem and not force_reanalyze:
+                        raced = (
+                            db.query(Prediction)
+                            .filter(
+                                Prediction.case_id == case.id,
+                                Prediction.idempotency_key == clean_idem,
+                                Prediction.image_version == image_version,
+                                Prediction.model_version == active_model_ver,
+                            )
+                            .first()
+                        )
+                        if raced is not None:
+                            return _prediction_response_from_row(raced, case, deduplicated=True)
+                    raise
 
+                app_logger.info(
+                    "POST /predict persisted: case_id=%s prediction_id=%s class=%s",
+                    case.id,
+                    prediction_record.id,
+                    result["predicted_class"],
+                )
 
+                result["prediction_id"] = prediction_record.id
+                result["case_id"] = case.id
+                result["image_version"] = image_version
+                result["created_at"] = prediction_record.created_at.isoformat()
+                result["deduplicated"] = False
 
-        result["prediction_id"] = prediction_record.id
+                create_notification(
+                    db,
+                    user_id=user.id,
+                    case_id=case.id,
+                    event_type="analysis_completed",
+                    title=f"AI Analysis Completed (Case #{case.id})",
+                    message=f"Research classification completed ({result['predicted_class']}, model {result.get('model_version', result['model'])}).",
+                )
 
-        result["case_id"] = case.id
+                # Quality advisory if image quality was assessed as poor
+                if case.image_quality_status == "poor":
+                    result["quality_warning"] = (
+                        "Notice: The uploaded image was assessed as having poor visual quality (e.g., blur, poor exposure, or low contrast). "
+                        "Predictions should be interpreted with extreme caution. A clearer photo is recommended."
+                    )
+                    if case.image_quality_details:
+                        result["quality_details"] = case.image_quality_details
 
-        result["created_at"] = prediction_record.created_at.isoformat()
+                return result
 
+            except ValueError as exc:
+                db.rollback()
+                raise HTTPException(
+                    status_code=400,
+                    detail=str(exc),
+                )
 
+            except FileNotFoundError:
+                db.rollback()
+                raise HTTPException(
+                    status_code=503,
+                    detail="AI model checkpoint is unavailable.",
+                )
 
-        return result
-
-
-
-    except ValueError as exc:
-
-        db.rollback()
-
-        raise HTTPException(
-
-            status_code=400,
-
-            detail=str(exc),
-
-        )
-
-
-
-    except FileNotFoundError:
-
-        db.rollback()
-
-        raise HTTPException(
-
-            status_code=503,
-
-            detail="AI model checkpoint is unavailable.",
-
-        )
-
-
-
-    except Exception as exc:
-
-        db.rollback()
-
-        raise HTTPException(
-
-            status_code=500,
-
-            detail=f"Prediction failed: {str(exc)}",
-
-        )
+            except Exception as exc:
+                db.rollback()
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Prediction failed: {str(exc)}",
+                )
 
 
 
@@ -2459,7 +3068,7 @@ async def gradcam_prediction(
 
 ):
 
-    allowed_types = {"image/jpeg", "image/png"}
+    allowed_types = {"image/jpeg", "image/png", "image/webp"}
 
 
 
@@ -2469,54 +3078,375 @@ async def gradcam_prediction(
 
             status_code=415,
 
-            detail="Only JPEG and PNG images are supported.",
+            detail="Only JPEG, PNG, and WEBP images are supported.",
 
         )
 
+    async with _get_heavy_semaphore():
+        image_bytes = await file.read()
+
+        if not image_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded image is empty.",
+            )
+
+        if len(image_bytes) > 10 * 1024 * 1024:
+            raise HTTPException(
+                status_code=413,
+                detail="Image exceeds 10 MB.",
+            )
+
+        try:
+            with Image.open(BytesIO(image_bytes)) as verify_im:
+                detected_fmt = str(verify_im.format or "").upper()
+                if detected_fmt not in ALLOWED_PIL_FORMATS:
+                    raise HTTPException(
+                        status_code=415,
+                        detail=f"Unsupported image content format '{detected_fmt}'. Only JPEG, PNG, and WEBP images are supported.",
+                    )
+                verify_im.verify()
+
+            from .gradcam import generate_gradcam
+
+            app_logger.info("POST /ai/gradcam start: bytes=%d content_type=%s", len(image_bytes), file.content_type)
+            result = generate_gradcam(image_bytes)
+            app_logger.info("POST /ai/gradcam complete: class=%s", result.get("predicted_class"))
+            return result
+
+        except HTTPException:
+            raise
+        except (ValueError, UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid or corrupted image file: {exc}",
+            )
+        except FileNotFoundError:
+            raise HTTPException(
+                status_code=503,
+                detail="AI model checkpoint is unavailable.",
+            )
+        finally:
+            image_bytes = b""
+            release_memory()
 
 
-    image_bytes = await file.read()
+# ---- Protected Uploaded Images ----
+@app.get("/uploads/{filename}")
+def protected_uploaded_image(
+    filename: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    from sqlalchemy import or_
+
+    clean_filename = sanitize_stored_filename(filename)
+
+    query = db.query(Case).filter(
+        or_(
+            Case.image_filename == clean_filename,
+            Case.processed_filename == clean_filename,
+            Case.mask_filename == clean_filename,
+            Case.overlay_filename == clean_filename,
+            Case.roi_filename == clean_filename,
+        )
+    )
+
+    role = user.clean_role
+
+    if role == "patient":
+        query = query.filter(Case.owner_id == user.id)
+
+    elif role == "admin":
+        pass
+
+    elif role == "clinician":
+        query = query.filter(Case.assigned_clinician_id == user.id)
+
+    elif role == "researcher":
+        if os.getenv("APP_ENV", "development").strip().lower() == "production":
+            raise HTTPException(status_code=403, detail="Research image access requires approval")
+        # Explicitly forbid researchers from accessing original/raw patient photographs
+        is_raw = db.query(Case).filter(Case.image_filename == clean_filename).first()
+        if is_raw:
+            raise HTTPException(status_code=403, detail="Forbidden: Researchers cannot access original raw patient images.")
+        query = query.filter(Case.image_filename != clean_filename)
+
+    else:
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    if query.first() is None:
+        raise HTTPException(status_code=404, detail="Image not found")
+
+    return stream_image_response(clean_filename, upload_dir=UPLOAD_DIR)
 
 
+# ---- Case Image Quality & Lesion Localization Details ----
+@app.get("/cases/{case_id}/quality")
+def get_case_image_quality(
+    case_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    case = db.query(Case).filter(Case.id == case_id).first()
+    if not case:
+        raise HTTPException(status_code=404, detail="Case not found")
 
-    if not image_bytes:
+    is_assigned = (user.clean_role == "clinician" and case.assigned_clinician_id == user.id)
+    if case.owner_id != user.id and user.clean_role != "admin" and not is_assigned:
+        raise HTTPException(status_code=403, detail="Forbidden: Access denied to case quality details.")
 
-        raise HTTPException(
+    if not case.image_quality_details:
+        if case.image_filename:
+            raw_img_bytes = read_stored_bytes(case.image_filename, UPLOAD_DIR)
+            if raw_img_bytes:
+                from .iqa import assess_image_quality
 
-            status_code=400,
+                details = assess_image_quality(raw_img_bytes)
+                case.image_quality_status = details["overall_quality"]
+                case.image_quality_details = details
+                db.commit()
+                return details
+        return {
+            "overall_quality": case.image_quality_status or "not_assessed",
+            "message": "Detailed image quality metrics not yet computed for this historical case.",
+        }
 
-            detail="Uploaded image is empty.",
+    return case.image_quality_details
 
+
+@app.get("/cases/{case_id}/localization")
+def get_case_lesion_localization(
+    case_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    case = db.query(Case).filter(Case.id == case_id).first()
+    if not case:
+        raise HTTPException(status_code=404, detail="Case not found")
+
+    is_assigned = (user.clean_role == "clinician" and case.assigned_clinician_id == user.id)
+    if case.owner_id != user.id and user.clean_role != "admin" and not is_assigned:
+        raise HTTPException(status_code=403, detail="Forbidden: Access denied to case localization details.")
+
+    return {
+        "localization_status": case.localization_status or "not_attempted",
+        "localization_method": case.localization_method,
+        "failure_reason": case.localization_failure_reason,
+        "bbox": case.lesion_bbox,
+        "mask_filename": case.mask_filename,
+        "overlay_filename": case.overlay_filename,
+        "roi_filename": case.roi_filename,
+        "disclaimer": "Experimental heuristic lesion localization for research visualization only. Not clinically certified.",
+    }
+
+
+# ---- Case Prediction History (Multi-Run Comparison) -------
+@app.get("/cases/{case_id}/predictions")
+def list_case_predictions(
+    case_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    case = db.query(Case).filter(Case.id == case_id).first()
+    if not case:
+        raise HTTPException(status_code=404, detail="Case not found.")
+
+    is_assigned_clinician = (user.clean_role == "clinician" and case.assigned_clinician_id == user.id)
+    if case.owner_id != user.id and user.clean_role != "admin" and not is_assigned_clinician:
+        raise HTTPException(status_code=403, detail="Forbidden: You do not have permission to view these predictions.")
+
+    rows = (
+        db.query(Prediction)
+        .filter(Prediction.case_id == case_id)
+        .order_by(Prediction.created_at.desc(), Prediction.id.desc())
+        .all()
+    )
+    return {
+        "case_id": case_id,
+        "count": len(rows),
+        "predictions": [
+            {
+                "prediction_id": p.id,
+                "case_id": p.case_id,
+                "model_name": p.model_name,
+                "model_version": p.model_version or MODEL_VERSION_ID,
+                "image_version": p.image_version,
+                "predicted_class": p.predicted_class,
+                "confidence": p.confidence,
+                "class_probabilities": p.class_probabilities,
+                "created_at": p.created_at.isoformat(),
+            }
+            for p in rows
+        ],
+    }
+
+
+# ---- Protected Case Report Export (JSON & CSV) ------------
+@app.get("/cases/{case_id}/report")
+def export_case_report(
+    case_id: int,
+    format: str = Query("json"),
+    request: Request = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    import csv
+    import io
+    import json
+    from fastapi.responses import Response
+
+    case = db.query(Case).filter(Case.id == case_id).first()
+    if not case:
+        raise HTTPException(status_code=404, detail="Case not found.")
+
+    is_assigned_clinician = (user.clean_role == "clinician" and case.assigned_clinician_id == user.id)
+    if case.owner_id != user.id and user.clean_role != "admin" and not is_assigned_clinician:
+        raise HTTPException(status_code=403, detail="Forbidden: You do not have permission to export this case report.")
+
+    fmt = (format or "json").strip().lower()
+    if fmt not in {"json", "csv"}:
+        raise HTTPException(status_code=400, detail="Unsupported format. Use 'json' or 'csv'.")
+
+    latest_pred = (
+        db.query(Prediction)
+        .filter(Prediction.case_id == case_id)
+        .order_by(Prediction.created_at.desc(), Prediction.id.desc())
+        .first()
+    )
+
+    report_payload = {
+        "report_title": "DermAI Case Screening & Research Report",
+        "generated_at_utc": datetime.datetime.utcnow().isoformat() + "Z",
+        "case": {
+            "id": case.id,
+            "title": case.title,
+            "notes": case.notes,
+            "created_at": case.created_at.isoformat(),
+            "clinical_status": case.clinical_status,
+            "clinician_notes": case.clinician_notes,
+            "reviewed_at": case.reviewed_at.isoformat() if case.reviewed_at else None,
+        },
+        "image_quality_assessment": {
+            "status": case.image_quality_status,
+            "details": case.image_quality_details,
+        },
+        "lesion_localization": {
+            "status": case.localization_status,
+            "method": case.localization_method,
+            "failure_reason": case.localization_failure_reason,
+            "bbox": case.lesion_bbox,
+            "note": "Experimental heuristic computer-vision region proposal only; not clinically validated.",
+        },
+        "ai_prediction": (
+            {
+                "prediction_id": latest_pred.id,
+                "model_name": latest_pred.model_name,
+                "model_version": latest_pred.model_version or MODEL_VERSION_ID,
+                "image_version": latest_pred.image_version,
+                "predicted_class": latest_pred.predicted_class,
+                "confidence": latest_pred.confidence,
+                "class_probabilities": latest_pred.class_probabilities,
+                "explainability_method": "Grad-CAM (features[-1], on-demand visual overlay)",
+                "created_at": latest_pred.created_at.isoformat(),
+            }
+            if latest_pred
+            else None
+        ),
+        "research_disclaimer": (
+            "DermAI is an experimental research, screening, and clinical decision-support prototype. "
+            "Predictions and confidence scores are not medical diagnoses. Always consult a qualified dermatologist."
+        ),
+    }
+
+    record_audit(
+        db,
+        "CASE_REPORT_GENERATED",
+        f"Case {case_id} report exported ({fmt}) by {user.email}",
+        user=user,
+        request=request,
+    )
+    create_notification(
+        db,
+        user_id=user.id,
+        case_id=case.id,
+        event_type="report_generated",
+        title=f"Case Report Generated (Case #{case.id})",
+        message=f"Generated {fmt.upper()} report for '{case.title}'.",
+    )
+
+    if fmt == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["Section", "Field", "Value"])
+        writer.writerow(["Case", "ID", case.id])
+        writer.writerow(["Case", "Title", case.title])
+        writer.writerow(["Case", "Created At", case.created_at.isoformat()])
+        writer.writerow(["Case", "Clinical Status", case.clinical_status])
+        writer.writerow(["Case", "Clinician Notes", case.clinician_notes or ""])
+        writer.writerow(["IQA", "Quality Status", case.image_quality_status])
+        writer.writerow(["Localization", "Status", case.localization_status or "not_attempted"])
+        if latest_pred:
+            writer.writerow(["AI Prediction", "Model Name", latest_pred.model_name])
+            writer.writerow(["AI Prediction", "Model Version", "1.0.0-efficientnet_b0_best"])
+            writer.writerow(["AI Prediction", "Predicted Class", latest_pred.predicted_class])
+            writer.writerow(["AI Prediction", "Confidence", f"{latest_pred.confidence:.6f}"])
+            writer.writerow(["AI Prediction", "Timestamp", latest_pred.created_at.isoformat()])
+            for cls_k, prob_v in sorted((latest_pred.class_probabilities or {}).items()):
+                writer.writerow(["Class Probability", cls_k, f"{prob_v:.6f}"])
+        writer.writerow(["Disclaimer", "Research Notice", report_payload["research_disclaimer"]])
+        return Response(
+            content="\ufeff" + buf.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="dermai_case_{case_id}_report.csv"'},
         )
 
+    return Response(
+        content=json.dumps(report_payload, indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="dermai_case_{case_id}_report.json"'},
+    )
 
 
-    if len(image_bytes) > 10 * 1024 * 1024:
-
-        raise HTTPException(
-
-            status_code=413,
-
-            detail="Image exceeds 10 MB.",
-
-        )
-
-
-
-    try:
-
-        result = generate_gradcam(image_bytes)
-
-        return result
+# ---- Lightweight In-App Notifications ---------------------
+@app.get("/notifications", response_model=list[NotificationOut])
+def list_my_notifications(
+    unread_only: bool = False,
+    limit: int = Query(30, ge=1, le=100),
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    q = db.query(Notification).filter(Notification.user_id == user.id)
+    if unread_only:
+        q = q.filter(Notification.is_read.is_(False))
+    return q.order_by(Notification.created_at.desc(), Notification.id.desc()).limit(limit).all()
 
 
+@app.patch("/notifications/{notif_id}/read", response_model=NotificationOut)
+def mark_notification_read(
+    notif_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    notif = db.query(Notification).filter(Notification.id == notif_id, Notification.user_id == user.id).first()
+    if not notif:
+        raise HTTPException(status_code=404, detail="Notification not found.")
+    notif.is_read = True
+    db.commit()
+    db.refresh(notif)
+    return notif
 
-    except ValueError as exc:
 
-        raise HTTPException(
+@app.patch("/notifications/read-all")
+def mark_all_notifications_read(
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    updated = (
+        db.query(Notification)
+        .filter(Notification.user_id == user.id, Notification.is_read.is_(False))
+        .update({"is_read": True})
+    )
+    db.commit()
+    return {"marked_read": updated}
 
-            status_code=400,
-
-            detail=str(exc),
-
-        )

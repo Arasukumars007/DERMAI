@@ -6,7 +6,7 @@ import {
   HelpCircle, X, Microscope, Key
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { ROLE_CONFIG, getRoleDashboardPath } from '../api';
+import { ROLE_CONFIG, IS_DEMO_UI_ENABLED, getRoleDashboardPath } from '../api';
 import '../auth.css';
 
 // Mapping from URL slug to role configuration key
@@ -144,8 +144,9 @@ export default function RoleLoginPage() {
     }
   }, [user, navigate]);
 
-  // Autofill demo credentials helper
+  // Autofill demo credentials helper (dev only)
   const handleAutofillDemo = () => {
+    if (!IS_DEMO_UI_ENABLED || !roleConfig.demoEmail) return;
     setEmail(roleConfig.demoEmail);
     setPassword(roleConfig.demoPassword);
     setError('');
@@ -256,16 +257,18 @@ export default function RoleLoginPage() {
             All sessions are cryptographically signed with JWT tokens and scoped to verified user permissions.
           </p>
 
-          <div style={{ marginTop: '2rem', padding: '1rem', background: 'rgba(255, 255, 255, 0.05)', borderRadius: '12px', border: '1px solid rgba(255, 255, 255, 0.1)' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#94a3b8', fontSize: '0.85rem', marginBottom: '6px' }}>
-              <Key size={16} color={roleConfig.badgeColor} />
-              <strong style={{ color: '#ffffff' }}>Demo Test Account Available:</strong>
+          {IS_DEMO_UI_ENABLED && roleConfig.demoEmail && (
+            <div style={{ marginTop: '2rem', padding: '1rem', background: 'rgba(255, 255, 255, 0.05)', borderRadius: '12px', border: '1px solid rgba(255, 255, 255, 0.1)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#94a3b8', fontSize: '0.85rem', marginBottom: '6px' }}>
+                <Key size={16} color={roleConfig.badgeColor} />
+                <strong style={{ color: '#ffffff' }}>Demo Test Account Available:</strong>
+              </div>
+              <div style={{ fontSize: '0.82rem', color: '#cbd5e1', lineHeight: '1.4' }}>
+                Email: <code>{roleConfig.demoEmail}</code><br />
+                Password: <code>{roleConfig.demoPassword}</code>
+              </div>
             </div>
-            <div style={{ fontSize: '0.82rem', color: '#cbd5e1', lineHeight: '1.4' }}>
-              Email: <code>{roleConfig.demoEmail}</code><br />
-              Password: <code>{roleConfig.demoPassword}</code>
-            </div>
-          </div>
+          )}
         </div>
 
         <div style={{ fontSize: '0.8rem', color: '#64748b' }}>
@@ -358,16 +361,18 @@ export default function RoleLoginPage() {
             /* ---- Sign In Form ---- */
             <form onSubmit={handleLoginSubmit} noValidate>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-4)' }}>
-                {/* 1-Click Demo Fill Button */}
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', background: 'var(--color-surface-subtle)' }}
-                  onClick={handleAutofillDemo}
-                >
-                  <Key size={14} color={roleConfig.badgeColor} />
-                  <span>Autofill Demo Credentials ({roleConfig.shortName})</span>
-                </button>
+                {/* 1-Click Demo Fill Button (dev only) */}
+                {IS_DEMO_UI_ENABLED && roleConfig.demoEmail && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', background: 'var(--color-surface-subtle)' }}
+                    onClick={handleAutofillDemo}
+                  >
+                    <Key size={14} color={roleConfig.badgeColor} />
+                    <span>Autofill Demo Credentials ({roleConfig.shortName})</span>
+                  </button>
+                )}
 
                 <div className="form-group">
                   <label className="form-label" htmlFor="roleEmail">
@@ -377,7 +382,7 @@ export default function RoleLoginPage() {
                     id="roleEmail"
                     className="form-input"
                     type="email"
-                    placeholder={roleConfig.demoEmail}
+                    placeholder={IS_DEMO_UI_ENABLED && roleConfig.demoEmail ? roleConfig.demoEmail : 'name@domain.com'}
                     value={email}
                     onChange={e => { setEmail(e.target.value); setError(''); }}
                     required

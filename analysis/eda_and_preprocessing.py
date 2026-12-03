@@ -83,32 +83,38 @@ def split_dataset_by_patient(df: pd.DataFrame, out_dir: Path, train_ratio=0.70, 
     np.random.seed(random_seed)
     
     if "patient_id" not in df.columns:
-        print("No 'patient_id' column found; performing regular random split.")
-        shuffled = df.sample(frac=1.0, random_state=random_seed).reset_index(drop=True)
-        n = len(df)
-        train_end = int(n * train_ratio)
-        val_end = int(n * (train_ratio + val_ratio))
-        train_df = shuffled.iloc[:train_end]
-        val_df = shuffled.iloc[train_end:val_end]
-        test_df = shuffled.iloc[val_end:]
-    else:
-        # Group patients by primary diagnosis for balanced patient assignment
-        patient_diag = df.groupby("patient_id")["diagnostic"].agg(lambda x: x.mode()[0]).reset_index()
-        
-        train_p, val_p, test_p = [], [], []
-        for diag, group in patient_diag.groupby("diagnostic"):
-            p_ids = group["patient_id"].sample(frac=1.0, random_state=random_seed).tolist()
-            n_p = len(p_ids)
-            n_train = int(n_p * train_ratio)
-            n_val = int(n_p * val_ratio)
-            
-            train_p.extend(p_ids[:n_train])
-            val_p.extend(p_ids[n_train:n_train + n_val])
-            test_p.extend(p_ids[n_train + n_val:])
-            
-        train_df = df[df["patient_id"].isin(set(train_p))].copy()
-        val_df = df[df["patient_id"].isin(set(val_p))].copy()
-        test_df = df[df["patient_id"].isin(set(test_p))].copy()
+        raise ValueError(
+            "Dataset splitting requires a 'patient_id' column. "
+            "Image-level random splitting is disabled to prevent patient data leakage."
+        )
+
+    patient_series = df["patient_id"]
+    if patient_series.isna().any() or (patient_series.astype(str).str.strip() == "").any():
+        raise ValueError(
+            "Dataset contains missing, null, or blank 'patient_id' values. "
+            "All records must have a valid patient_id before patient-level splitting."
+        )
+
+    if "diagnostic" not in df.columns or df["diagnostic"].isna().any():
+        raise ValueError("Dataset must contain a non-null 'diagnostic' column for stratified splitting.")
+
+    # Group patients by primary diagnosis for balanced patient assignment
+    patient_diag = df.groupby("patient_id")["diagnostic"].agg(lambda x: x.mode()[0]).reset_index()
+
+    train_p, val_p, test_p = [], [], []
+    for diag, group in patient_diag.groupby("diagnostic"):
+        p_ids = group["patient_id"].sample(frac=1.0, random_state=random_seed).tolist()
+        n_p = len(p_ids)
+        n_train = int(n_p * train_ratio)
+        n_val = int(n_p * val_ratio)
+
+        train_p.extend(p_ids[:n_train])
+        val_p.extend(p_ids[n_train:n_train + n_val])
+        test_p.extend(p_ids[n_train + n_val:])
+
+    train_df = df[df["patient_id"].isin(set(train_p))].copy()
+    val_df = df[df["patient_id"].isin(set(val_p))].copy()
+    test_df = df[df["patient_id"].isin(set(test_p))].copy()
 
     # Save split manifests
     train_df.to_csv(out_dir / "train_split.csv", index=False)

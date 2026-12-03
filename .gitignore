@@ -21,11 +21,15 @@ backup/
 database_backup*/
 *backup*
 
-# Trained AI models and training data
+# Trained AI models and heavy training artifacts (keep training scripts & aggregate reports/charts trackable)
 *.pth
 *.pt
 *.onnx
-training/
+*.npz
+splits/
+**/test_predictions*.csv
+training/outputs/archived_interrupted_mobilenet_v3/
+training/outputs/resnet50/
 
 # Python environment
 .venv*/

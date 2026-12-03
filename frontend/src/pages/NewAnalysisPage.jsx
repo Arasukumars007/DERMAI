@@ -1,14 +1,15 @@
+import SecureImage from '../components/SecureImage';
 import React, { useState, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Upload, X, CheckCircle2, AlertCircle,
-  Scan, ArrowRight, RefreshCw, Eye, ShieldCheck, AlertTriangle
+  Scan, ArrowRight, RefreshCw, Eye, ShieldCheck, AlertTriangle, Crosshair
 } from 'lucide-react';
 import { casesApi, aiApi } from '../api';
 import DashboardLayout from './DashboardLayout';
 import CaseDetailModal from '../components/CaseDetailModal';
 
-const ACCEPTED_TYPES = ['image/jpeg', 'image/png'];
+const ACCEPTED_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MB
 const CLASS_NAMES = {
   ACK: 'Actinic Keratosis',
@@ -19,10 +20,25 @@ const CLASS_NAMES = {
   SEK: 'Seborrheic Keratosis',
 };
 
+const STAGE_LABELS = {
+  creating: 'Step 1/5: Creating case record...',
+  uploading: 'Step 2/5: Uploading original skin photograph...',
+  preprocessing: 'Step 3/5: Running image quality assessment & lesion localization...',
+  model_init: 'Step 4/5: Initializing EfficientNet-B0 model & running prediction...',
+  model_cold: 'Step 4/5: Warming EfficientNet-B0 model (cold start may take 15–45s) & running prediction...',
+  gradcam: 'Step 5/5: Generating Grad-CAM explainability heatmap...',
+};
+
+function sanitizeUiError(err, fallback) {
+  const raw = err?.message || '';
+  if (!raw || raw.trim().startsWith('<')) return fallback;
+  return raw;
+}
+
 function validateImageFile(file) {
   if (!file) return 'No image file was provided.';
   if (!ACCEPTED_TYPES.includes(file.type)) {
-    return 'Unsupported format. Please upload a JPG, JPEG, or PNG image.';
+    return 'Unsupported format. Please upload a JPG, JPEG, PNG, or WEBP image.';
   }
   if (file.size > MAX_FILE_SIZE) {
     return `File size is ${(file.size / (1024 * 1024)).toFixed(1)} MB. Maximum allowed size is 10 MB.`;
@@ -32,6 +48,7 @@ function validateImageFile(file) {
 
 export default function NewAnalysisPage() {
   const [step, setStep] = useState('form'); // 'form' | 'uploading' | 'done' | 'error'
+  const [analysisStage, setAnalysisStage] = useState('');
   const [title, setTitle] = useState('');
   const [notes, setNotes] = useState('');
   const [file, setFile] = useState(null);
@@ -43,9 +60,128 @@ export default function NewAnalysisPage() {
   const [predictionError, setPredictionError] = useState('');
   const [gradcam, setGradcam] = useState(null);
   const [gradcamError, setGradcamError] = useState('');
+  const [idempotencyKey, setIdempotencyKey] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [fieldErrors, setFieldErrors] = useState({});
   const [selectedCaseModal, setSelectedCaseModal] = useState(null);
+  const [retryingAi, setRetryingAi] = useState(false);
+  const [retryingGradcam, setRetryingGradcam] = useState(false);
+
+  const runGradcamOnly = async (targetFile) => {
+    setGradcamError('');
+    setAnalysisStage('gradcam');
+    try {
+      const gradcamResult = await aiApi.gradcam(targetFile);
+      if (!gradcamResult?.gradcam_image) {
+        throw new Error('The API did not return a Grad-CAM image.');
+      }
+      setGradcam(gradcamResult);
+      return true;
+    } catch (err) {
+      console.error('[DermAI] POST /ai/gradcam failed:', err);
+      setGradcamError(sanitizeUiError(err, 'Grad-CAM visualization could not be completed. Please retry.'));
+      return false;
+    }
+  };
+
+  const runPredictionAndGradcam = async (
+    targetFile,
+    targetCaseId,
+    {
+      idemKey = idempotencyKey,
+      forceReanalyze = false,
+      skipPredictIfPresent = false,
+      existingPrediction = prediction,
+    } = {}
+  ) => {
+    setPredictionError('');
+    setGradcamError('');
+    let predictSucceeded = Boolean(existingPrediction) && skipPredictIfPresent && !forceReanalyze;
+    let skipGradcamDueToServerOutage = false;
+
+    if (!predictSucceeded) {
+      let isWarm = true;
+      try {
+        const health = await aiApi.health();
+        isWarm = Boolean(health?.model_loaded);
+      } catch {
+        isWarm = false;
+      }
+      setAnalysisStage(isWarm ? 'model_init' : 'model_cold');
+
+      try {
+        const result = await aiApi.predict(targetFile, targetCaseId, {
+          idempotencyKey: idemKey,
+          forceReanalyze,
+        });
+        setPrediction(result);
+        predictSucceeded = true;
+      } catch (predictionErr) {
+        console.error('[DermAI] POST /predict failed:', predictionErr);
+        setPredictionError(
+          sanitizeUiError(
+            predictionErr,
+            'AI prediction could not be completed right now. Your case was preserved; please retry.'
+          )
+        );
+        if (!predictionErr.status || predictionErr.status >= 500) {
+          skipGradcamDueToServerOutage = true;
+        }
+      }
+    }
+
+    setProgress(85);
+    if (skipGradcamDueToServerOutage && !predictSucceeded) {
+      setGradcamError(
+        'Grad-CAM visualization was skipped because the AI prediction service did not respond. Please retry once the server is ready.'
+      );
+      return;
+    }
+
+    setProgress(90);
+    await runGradcamOnly(targetFile);
+  };
+
+  const handleRetryAi = async () => {
+    if (!file || !createdCase?.id || retryingAi || retryingGradcam) return;
+    setRetryingAi(true);
+    try {
+      await runPredictionAndGradcam(file, createdCase.id, {
+        idemKey: idempotencyKey,
+        forceReanalyze: false,
+        skipPredictIfPresent: true,
+        existingPrediction: prediction,
+      });
+    } finally {
+      setRetryingAi(false);
+    }
+  };
+
+  const handleRetryGradcam = async () => {
+    if (!file || retryingGradcam || retryingAi) return;
+    setRetryingGradcam(true);
+    try {
+      await runGradcamOnly(file);
+    } finally {
+      setRetryingGradcam(false);
+    }
+  };
+
+  const handleReanalyze = async () => {
+    if (!file || !createdCase?.id || retryingAi || retryingGradcam) return;
+    setRetryingAi(true);
+    try {
+      const nextKey = `reanalyze-${createdCase.id}-${Date.now()}`;
+      setIdempotencyKey(nextKey);
+      await runPredictionAndGradcam(file, createdCase.id, {
+        idemKey: nextKey,
+        forceReanalyze: true,
+        skipPredictIfPresent: false,
+      });
+    } finally {
+      setRetryingAi(false);
+    }
+  };
   const fileInputRef = useRef(null);
 
   const handleFileSelect = (selected) => {
@@ -108,23 +244,24 @@ export default function NewAnalysisPage() {
     if (!validateForm()) return;
 
     setStep('uploading');
+    setAnalysisStage('creating');
     setErrorMsg('');
     setPrediction(null);
     setPredictionError('');
     setGradcam(null);
     setGradcamError('');
-    setProgress(10);
+    setIdempotencyKey('');
+    setProgress(15);
 
     try {
       // Step 1: Create case record
-      setProgress(25);
-
       const newCase = await casesApi.create({
         title: title.trim(),
         notes: notes.trim(),
       });
 
-      // Step 2: Upload and preprocess image
+      // Step 2: Upload, IQA & lesion localization
+      setAnalysisStage('preprocessing');
       setProgress(45);
 
       const processedCase = await casesApi.uploadImage(
@@ -133,85 +270,105 @@ export default function NewAnalysisPage() {
       );
 
       setCreatedCase(processedCase);
+      const stableAttemptKey = `case-${newCase.id}-${processedCase.image_filename || 'img'}`;
+      setIdempotencyKey(stableAttemptKey);
       setProgress(70);
 
-      // Step 3: Run EfficientNet-B0 prediction
-      try {
-        const result = await aiApi.predict(file, newCase.id);
-        setPrediction(result);
-      } catch (predictionErr) {
-        setPredictionError(
-          predictionErr.message || 'AI prediction failed.'
-        );
-      }
-
-      // Step 4: Generate an explainability heatmap (independent of prediction).
-      setProgress(85);
-      try {
-        const gradcamResult = await aiApi.gradcam(file);
-        if (!gradcamResult?.gradcam_image) {
-          throw new Error('The API did not return a Grad-CAM image.');
-        }
-        setGradcam(gradcamResult);
-      } catch (err) {
-        setGradcamError(
-          err.message || 'Grad-CAM visualization failed.'
-        );
-      }
-
+      // Step 3 & Step 4: Run EfficientNet-B0 prediction and Grad-CAM
+      await runPredictionAndGradcam(file, newCase.id, {
+        idemKey: stableAttemptKey,
+        forceReanalyze: false,
+        skipPredictIfPresent: false,
+        existingPrediction: null,
+      });
 
       setProgress(100);
+      setAnalysisStage('');
       setStep('done');
 
     } catch (err) {
+      console.error('[DermAI] Case creation or image upload failed:', err);
       setErrorMsg(
-        err.message ||
-        'Image upload or preprocessing failed. Please verify the file.'
+        sanitizeUiError(
+          err,
+          'Image upload or preprocessing failed. Please verify the file and try again.'
+        )
       );
+      setAnalysisStage('');
       setStep('error');
     }
   };
   const resetForm = () => {
     setStep('form');
+    setAnalysisStage('');
     setTitle('');
     setNotes('');
     setFile(null);
     setPreview('');
     setProgress(0);
     setCreatedCase(null);
-    setErrorMsg('');
-    setFieldErrors({});
     setPrediction(null);
     setPredictionError('');
     setGradcam(null);
     setGradcamError('');
+    setIdempotencyKey('');
+    setErrorMsg('');
+    setFieldErrors({});
     setSelectedCaseModal(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
-  // ---- Successful Preprocessing View ----
+  // ---- Analysis Result / Completion View ----
   if (step === 'done' && createdCase) {
     const rawUrl = createdCase.image_filename ? casesApi.getImageUrl(createdCase.image_filename) : null;
     const prepUrl = createdCase.processed_filename ? casesApi.getImageUrl(createdCase.processed_filename) : null;
+    const overlayUrl = createdCase.overlay_filename ? casesApi.getImageUrl(createdCase.overlay_filename) : null;
+    const maskUrl = createdCase.mask_filename ? casesApi.getImageUrl(createdCase.mask_filename) : null;
+    const roiUrl = createdCase.roi_filename ? casesApi.getImageUrl(createdCase.roi_filename) : null;
+    const iqa = typeof createdCase.image_quality_details === 'string'
+      ? (() => { try { return JSON.parse(createdCase.image_quality_details); } catch (e) { return null; } })()
+      : createdCase.image_quality_details;
+
+    const predictionDone = Boolean(prediction);
+    const fullAiCompleted = Boolean(prediction && gradcam);
+    const pageTitle = fullAiCompleted
+      ? 'New Analysis — AI Analysis Completed'
+      : predictionDone
+      ? 'New Analysis — Prediction Completed (Grad-CAM Pending)'
+      : 'New Analysis — Case Uploaded (AI Prediction Pending)';
+    const bannerHeading = fullAiCompleted
+      ? 'AI Analysis Completed!'
+      : predictionDone
+      ? 'Case Preprocessed & AI Prediction Completed'
+      : 'Case Saved — AI Prediction Pending';
+    const bannerSubtext = fullAiCompleted
+      ? 'Your skin image has been preprocessed, analyzed by EfficientNet-B0, and visualized with Grad-CAM.'
+      : predictionDone
+      ? 'Prediction succeeded and was saved. Grad-CAM visualization can be retried independently below.'
+      : 'Your case and preprocessed image are safely stored, but AI prediction failed. Retry prediction below without re-uploading.';
 
     return (
-      <DashboardLayout title="New Analysis — AI Analysis Completed">
+      <DashboardLayout title={pageTitle}>
         <div style={{ maxWidth: 840, margin: '0 auto', padding: 'var(--space-6) 0' }}>
           {/* Header Banner */}
           <div style={{ textAlign: 'center', marginBottom: 'var(--space-8)' }}>
             <div style={{
               width: 64, height: 64, borderRadius: '50%',
-              background: '#dcfce7', color: '#166534',
+              background: predictionDone ? '#dcfce7' : '#fef3c7',
+              color: predictionDone ? '#166534' : '#b45309',
               display: 'flex', alignItems: 'center', justifyContent: 'center',
-              margin: '0 auto var(--space-4)', boxShadow: '0 0 20px rgba(16, 185, 129, 0.25)'
+              margin: '0 auto var(--space-4)',
+              boxShadow: predictionDone
+                ? '0 0 20px rgba(16, 185, 129, 0.25)'
+                : '0 0 20px rgba(245, 158, 11, 0.22)'
             }}>
-              <CheckCircle2 size={36} />
+              {predictionDone ? <CheckCircle2 size={36} /> : <AlertTriangle size={34} />}
             </div>
             <h2 style={{ fontSize: 'var(--font-size-3xl)', fontWeight: 800, marginBottom: 'var(--space-2)' }}>
-              Case Created &amp; Preprocessed!
+              {bannerHeading}
             </h2>
             <p style={{ color: 'var(--color-text-3)', fontSize: 'var(--font-size-base)' }}>
-              Your mobile skin capture has been ingested, orientation-corrected, and normalized to 224×224 resolution.
+              {bannerSubtext}
             </p>
           </div>
 
@@ -326,15 +483,39 @@ export default function NewAnalysisPage() {
                 }}>
                   Processing device: {prediction.device}
                 </p>
+
+                {file && createdCase?.id && (
+                  <div style={{ marginTop: 12 }}>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={handleReanalyze}
+                      disabled={retryingAi || retryingGradcam}
+                    >
+                      <RefreshCw size={14} /> {retryingAi ? 'Re-analyzing...' : 'Run New Re-analysis'}
+                    </button>
+                  </div>
+                )}
               </>
             ) : (
               <div className="alert alert-warning">
                 <AlertTriangle size={20} />
-                <div>
+                <div style={{ flex: 1 }}>
                   <strong>Prediction unavailable</strong>
                   <p>
                     {predictionError || 'The AI prediction could not be completed.'}
                   </p>
+                  {file && createdCase?.id && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      style={{ marginTop: 10 }}
+                      onClick={handleRetryAi}
+                      disabled={retryingAi}
+                    >
+                      <RefreshCw size={14} /> {retryingAi ? 'Retrying AI Analysis...' : 'Retry AI Prediction & Grad-CAM'}
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -366,7 +547,7 @@ export default function NewAnalysisPage() {
               <strong>1. Original Mobile Upload</strong>
               <div style={{ height: 240, marginTop: 12 }}>
                 {rawUrl && (
-                  <img
+                  <SecureImage
                     src={rawUrl}
                     alt="Original upload"
                     style={{ width: '100%', height: '100%', objectFit: 'contain' }}
@@ -380,7 +561,7 @@ export default function NewAnalysisPage() {
               <strong>2. 224×224 Preprocessed Canvas</strong>
               <div style={{ height: 240, marginTop: 12 }}>
                 {prepUrl && (
-                  <img
+                  <SecureImage
                     src={prepUrl}
                     alt="Preprocessed image"
                     style={{ width: '100%', height: '100%', objectFit: 'contain' }}
@@ -388,6 +569,256 @@ export default function NewAnalysisPage() {
                 )}
               </div>
               <small>EXIF corrected • RGB • 224×224</small>
+            </div>
+          </div>
+
+          {/* 3. Image Quality Assessment (IQA) */}
+          {iqa && (
+            <div
+              className="card"
+              style={{
+                padding: 'var(--space-5)',
+                marginBottom: 'var(--space-6)',
+                border: '1px solid var(--color-border)',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  marginBottom: 'var(--space-3)',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
+                  <ShieldCheck size={20} style={{ color: 'var(--color-primary)' }} />
+                  <h3 style={{ margin: 0, fontSize: 'var(--font-size-lg)' }}>
+                    Image Quality Assessment (IQA)
+                  </h3>
+                </div>
+                <span
+                  className={`badge ${
+                    iqa.overall_quality === 'good'
+                      ? 'badge-green'
+                      : iqa.overall_quality === 'acceptable'
+                      ? 'badge-yellow'
+                      : 'badge-red'
+                  }`}
+                  style={{ textTransform: 'capitalize', fontWeight: 700, fontSize: '0.8rem' }}
+                >
+                  Quality: {iqa.overall_quality}
+                </span>
+              </div>
+
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
+                  gap: 'var(--space-3)',
+                  marginTop: 'var(--space-3)',
+                }}
+              >
+                <div style={{ background: 'var(--color-surface-subtle)', padding: '10px', borderRadius: 'var(--radius-sm)' }}>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--color-text-3)' }}>Sharpness (Blur Score):</div>
+                  <div style={{ fontWeight: 700, fontSize: '1rem', marginTop: 3 }}>
+                    {iqa.blur_score?.toFixed(1) ?? 'N/A'}
+                  </div>
+                  <div style={{ fontSize: '0.7rem', color: 'var(--color-text-3)' }}>Laplacian Variance (τ=100)</div>
+                </div>
+
+                <div style={{ background: 'var(--color-surface-subtle)', padding: '10px', borderRadius: 'var(--radius-sm)' }}>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--color-text-3)' }}>Luminance (Exposure):</div>
+                  <div style={{ fontWeight: 700, fontSize: '1rem', marginTop: 3, textTransform: 'capitalize' }}>
+                    {iqa.brightness_score?.toFixed(1) ?? 'N/A'} ({iqa.exposure_assessment || 'normal'})
+                  </div>
+                  <div style={{ fontSize: '0.7rem', color: 'var(--color-text-3)' }}>Mean Grayscale Value (40–220)</div>
+                </div>
+
+                <div style={{ background: 'var(--color-surface-subtle)', padding: '10px', borderRadius: 'var(--radius-sm)' }}>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--color-text-3)' }}>Contrast:</div>
+                  <div style={{ fontWeight: 700, fontSize: '1rem', marginTop: 3 }}>
+                    {iqa.contrast_score?.toFixed(1) ?? 'N/A'}
+                  </div>
+                  <div style={{ fontSize: '0.7rem', color: 'var(--color-text-3)' }}>Pixel Intensity Std Dev (τ=25)</div>
+                </div>
+
+                <div style={{ background: 'var(--color-surface-subtle)', padding: '10px', borderRadius: 'var(--radius-sm)' }}>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--color-text-3)' }}>Raw Resolution:</div>
+                  <div style={{ fontWeight: 700, fontSize: '1rem', marginTop: 3 }}>
+                    {iqa.resolution?.width} × {iqa.resolution?.height}
+                  </div>
+                  <div style={{ fontSize: '0.7rem', color: 'var(--color-text-3)' }}>Format: {iqa.format}</div>
+                </div>
+              </div>
+
+              {iqa.quality_warnings && iqa.quality_warnings.length > 0 && (
+                <div style={{ marginTop: 'var(--space-3)' }}>
+                  {iqa.quality_warnings.map((w, idx) => (
+                    <div key={idx} style={{ fontSize: '0.78rem', color: '#f59e0b', display: 'flex', alignItems: 'center', gap: 6, marginTop: 4 }}>
+                      <AlertTriangle size={14} /> {w}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {iqa.recapture_recommendation && (
+                <div
+                  style={{
+                    marginTop: 'var(--space-4)',
+                    padding: '10px 14px',
+                    borderRadius: 'var(--radius-sm)',
+                    background: 'rgba(245, 158, 11, 0.1)',
+                    border: '1px solid rgba(245, 158, 11, 0.3)',
+                    fontSize: '0.8rem',
+                    color: '#d97706',
+                  }}
+                >
+                  <strong>Recapture Recommendation:</strong> {iqa.recapture_recommendation}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 4. Experimental Lesion Localization */}
+          <div
+            className="card"
+            style={{
+              padding: 'var(--space-5)',
+              marginBottom: 'var(--space-6)',
+              border: '1px solid var(--color-border)',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                marginBottom: 'var(--space-3)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
+                <Crosshair size={20} style={{ color: '#0284c7' }} />
+                <h3 style={{ margin: 0, fontSize: 'var(--font-size-lg)' }}>
+                  Experimental Lesion Localization
+                </h3>
+              </div>
+              <span
+                className={`badge ${
+                  createdCase.localization_status === 'success' ? 'badge-green' : 'badge-yellow'
+                }`}
+                style={{ textTransform: 'capitalize', fontWeight: 700 }}
+              >
+                Status: {createdCase.localization_status || 'not_attempted'}
+              </span>
+            </div>
+
+            <p style={{ color: 'var(--color-text-3)', fontSize: '0.85rem', marginBottom: 16 }}>
+              Automated computer-vision localization isolating the salient lesion region using adaptive Otsu thresholding, morphological refinement, and border artifact filtering.
+            </p>
+
+            {createdCase.localization_status === 'success' && overlayUrl ? (
+              <div>
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+                    gap: 16,
+                  }}
+                >
+                  <div style={{ textAlign: 'center' }}>
+                    <div style={{ fontSize: '0.8rem', fontWeight: 700, marginBottom: 8, color: '#0284c7' }}>
+                      Candidate Bounding Box Overlay
+                    </div>
+                    <div style={{ height: 220, background: '#09261d', borderRadius: 8, overflow: 'hidden' }}>
+                      <SecureImage
+                        src={overlayUrl}
+                        alt="Lesion Bounding Box Overlay"
+                        style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                      />
+                    </div>
+                  </div>
+
+                  {maskUrl && (
+                    <div style={{ textAlign: 'center' }}>
+                      <div style={{ fontSize: '0.8rem', fontWeight: 700, marginBottom: 8, color: '#10b981' }}>
+                        Binary Lesion Mask
+                      </div>
+                      <div style={{ height: 220, background: '#09261d', borderRadius: 8, overflow: 'hidden' }}>
+                        <SecureImage
+                          src={maskUrl}
+                          alt="Binary Lesion Mask"
+                          style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {roiUrl && (
+                    <div style={{ textAlign: 'center' }}>
+                      <div style={{ fontSize: '0.8rem', fontWeight: 700, marginBottom: 8, color: '#06b6d4' }}>
+                        Extracted Lesion ROI
+                      </div>
+                      <div style={{ height: 220, background: '#09261d', borderRadius: 8, overflow: 'hidden' }}>
+                        <SecureImage
+                          src={roiUrl}
+                          alt="Cropped Lesion ROI"
+                          style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div
+                  style={{
+                    marginTop: 16,
+                    padding: '8px 12px',
+                    borderRadius: 'var(--radius-sm)',
+                    background: 'var(--color-surface-subtle)',
+                    fontSize: '0.78rem',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                  }}
+                >
+                  <div>
+                    <strong>Bounding Box:</strong>{' '}
+                    {Array.isArray(createdCase.lesion_bbox)
+                      ? `[${createdCase.lesion_bbox.join(', ')}]`
+                      : 'Detected'}
+                  </div>
+                  <div>
+                    <strong>Method:</strong>{' '}
+                    {createdCase.localization_method ||
+                      'CLAHE-LAB Adaptive Otsu + MRF Refinement (Experimental CV)'}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="alert alert-warning">
+                <AlertTriangle size={18} />
+                <div>
+                  <div>
+                    {createdCase.localization_failure_reason ||
+                      'Lesion localization could not reliably isolate a bounded lesion candidate in this image.'}
+                  </div>
+                  <small style={{ display: 'block', marginTop: 4, opacity: 0.85 }}>
+                    Full-image EfficientNet-B0 classification and Grad-CAM remain independent of experimental localization.
+                  </small>
+                </div>
+              </div>
+            )}
+
+            <div
+              style={{
+                marginTop: 12,
+                fontSize: '0.72rem',
+                color: 'var(--color-text-3)',
+                fontStyle: 'italic',
+              }}
+            >
+              Note: PAD-UFES-20 does not contain ground-truth segmentation masks or bounding-box annotations. This output is an experimental heuristic visualization for research decision support and is not clinically certified.
             </div>
           </div>
 
@@ -463,10 +894,26 @@ export default function NewAnalysisPage() {
             ) : (
               <div className="alert alert-warning">
                 <AlertTriangle size={20} />
-                <span>
-                  {gradcamError ||
-                    'Grad-CAM visualization is unavailable.'}
-                </span>
+                <div style={{ flex: 1 }}>
+                  <span>
+                    {gradcamError ||
+                      'Grad-CAM visualization is unavailable.'}
+                  </span>
+                  {file && (
+                    <div>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        style={{ marginTop: 10 }}
+                        onClick={handleRetryGradcam}
+                        disabled={retryingGradcam || retryingAi}
+                      >
+                        <RefreshCw size={14} />{' '}
+                        {retryingGradcam ? 'Retrying Grad-CAM...' : 'Retry Grad-CAM Only'}
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -546,7 +993,7 @@ export default function NewAnalysisPage() {
             {/* Left: Image Upload */}
             <div>
               <label className="form-label" style={{ marginBottom: 'var(--space-2)' }}>
-                Skin Lesion Image (JPG, PNG)
+                Skin Lesion Image (JPG, PNG, WEBP)
               </label>
 
               {!preview ? (
@@ -568,7 +1015,7 @@ export default function NewAnalysisPage() {
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept=".jpg,.jpeg,.png"
+                    accept=".jpg,.jpeg,.png,.webp"
                     className="sr-only"
                     onChange={onFileInputChange}
                   />
@@ -585,7 +1032,7 @@ export default function NewAnalysisPage() {
                   </div>
 
                   <div className="dropzone-hint">
-                    Supports JPG, JPEG, PNG • Up to 10 MB
+                    Supports JPG, JPEG, PNG, WEBP • Up to 10 MB
                   </div>
                 </div>
               ) : (
@@ -709,7 +1156,7 @@ export default function NewAnalysisPage() {
                     fontSize: 'var(--font-size-xs)',
                     marginBottom: '4px'
                   }}>
-                    <span>Uploading, preprocessing and running AI...</span>
+                    <span>{STAGE_LABELS[analysisStage] || 'Processing skin analysis...'}</span>
                     <span>{progress}%</span>
                   </div>
 
@@ -731,7 +1178,7 @@ export default function NewAnalysisPage() {
                 {step === 'uploading' ? (
                   <>
                     <span className="spinner" />
-                    <span>Processing Image...</span>
+                    <span>{STAGE_LABELS[analysisStage] || 'Processing Image...'}</span>
                   </>
                 ) : (
                   <>

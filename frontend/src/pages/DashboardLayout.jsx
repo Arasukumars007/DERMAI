@@ -1,13 +1,13 @@
-import React, { useState, createContext, useContext } from 'react';
+import React, { useState, useEffect, useCallback, createContext, useContext } from 'react';
 import { Link, useLocation, useNavigate, Outlet } from 'react-router-dom';
 import {
   Microscope, LayoutDashboard, PlusCircle, FolderOpen,
-  History, User, Settings, LogOut, Menu, X,
+  History, User, Settings, LogOut, Menu, X, Bell, Check,
   ShieldCheck, Stethoscope, FlaskConical, Cpu, Shield,
   Key, Layers, Activity, Users, HardDrive, BarChart3
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { ROLE_CONFIG, getRoleDashboardPath } from '../api';
+import { ROLE_CONFIG, IS_DEMO_UI_ENABLED, getRoleDashboardPath, notificationsApi } from '../api';
 import '../dashboard.css';
 import '../roles.css';
 
@@ -72,6 +72,38 @@ export default function DashboardLayout({ children, title, currentRole }) {
   const navigate = useNavigate();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showRoleSwitcher, setShowRoleSwitcher] = useState(false);
+  const [showNotifications, setShowNotifications] = useState(false);
+  const [notifications, setNotifications] = useState([]);
+
+  const loadNotifications = useCallback(async () => {
+    if (!user) return;
+    try {
+      const list = await notificationsApi.list(false);
+      if (Array.isArray(list)) setNotifications(list);
+    } catch {
+      // Ignore transient polling failures
+    }
+  }, [user]);
+
+  useEffect(() => {
+    loadNotifications();
+  }, [loadNotifications]);
+
+  const unreadCount = notifications.filter((n) => !n.is_read).length;
+
+  const handleMarkNotifRead = async (id) => {
+    try {
+      await notificationsApi.markRead(id);
+      setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, is_read: true } : n)));
+    } catch { /* ignore */ }
+  };
+
+  const handleMarkAllRead = async () => {
+    try {
+      await notificationsApi.markAllRead();
+      setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })));
+    } catch { /* ignore */ }
+  };
 
   // If already rendered inside an outer DashboardLayout, don't nest shells
   if (isInsideLayout) {
@@ -241,6 +273,73 @@ export default function DashboardLayout({ children, title, currentRole }) {
             </div>
 
             <div className="top-bar-actions" style={{ position: 'relative' }}>
+              {/* In-App Notifications Bell */}
+              <div style={{ position: 'relative' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    const next = !showNotifications;
+                    setShowNotifications(next);
+                    if (next) loadNotifications();
+                  }}
+                  aria-label="Toggle notifications"
+                  style={{ position: 'relative', display: 'flex', alignItems: 'center', gap: '5px' }}
+                >
+                  <Bell size={15} />
+                  {unreadCount > 0 && (
+                    <span style={{
+                      background: '#dc2626', color: '#fff', borderRadius: '999px',
+                      padding: '1px 6px', fontSize: '0.68rem', fontWeight: 700,
+                    }}>
+                      {unreadCount}
+                    </span>
+                  )}
+                </button>
+                {showNotifications && (
+                  <div
+                    style={{
+                      position: 'absolute', right: 0, top: 'calc(100% + 8px)',
+                      background: '#ffffff', border: '1px solid var(--color-border)',
+                      borderRadius: '12px', boxShadow: '0 10px 25px rgba(0,0,0,0.12)',
+                      width: '320px', maxHeight: '360px', overflowY: 'auto', zIndex: 120, padding: '10px',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', paddingBottom: '6px', borderBottom: '1px solid var(--color-border)' }}>
+                      <strong style={{ fontSize: '0.82rem' }}>Notifications ({unreadCount} unread)</strong>
+                      {unreadCount > 0 && (
+                        <button type="button" className="btn btn-ghost btn-sm" onClick={handleMarkAllRead} style={{ fontSize: '0.72rem', padding: '2px 6px' }}>
+                          <Check size={12} /> Mark all read
+                        </button>
+                      )}
+                    </div>
+                    {notifications.length === 0 ? (
+                      <div style={{ fontSize: '0.8rem', color: 'var(--color-text-3)', padding: '12px 4px', textAlign: 'center' }}>
+                        No notifications yet.
+                      </div>
+                    ) : (
+                      notifications.map((n) => (
+                        <div
+                          key={n.id}
+                          onClick={() => !n.is_read && handleMarkNotifRead(n.id)}
+                          style={{
+                            padding: '8px', borderRadius: '8px', marginBottom: '6px', cursor: n.is_read ? 'default' : 'pointer',
+                            background: n.is_read ? 'transparent' : 'rgba(13, 148, 136, 0.08)',
+                            border: '1px solid var(--color-border)',
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem', fontWeight: n.is_read ? 500 : 700 }}>
+                            <span>{n.title}</span>
+                            {!n.is_read && <span style={{ color: '#0d9488', fontSize: '0.7rem' }}>NEW</span>}
+                          </div>
+                          <div style={{ fontSize: '0.74rem', color: 'var(--color-text-2)', marginTop: '3px' }}>{n.message}</div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+
               {/* Active Role Tag */}
               <div
                 className={`badge badge-role-${cleanRole}`}
@@ -250,8 +349,9 @@ export default function DashboardLayout({ children, title, currentRole }) {
                 <span>{roleConfig.name}</span>
               </div>
 
-              {/* Role Demo Switcher Dropdown Button */}
-              <div style={{ position: 'relative' }}>
+              {/* Role Demo Switcher Dropdown Button (dev only) */}
+              {IS_DEMO_UI_ENABLED && (
+                <div style={{ position: 'relative' }}>
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
@@ -327,7 +427,8 @@ export default function DashboardLayout({ children, title, currentRole }) {
                     </div>
                   </div>
                 )}
-              </div>
+                </div>
+              )}
             </div>
           </header>
 

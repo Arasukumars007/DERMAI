@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { mlApi } from '../api';
 import DashboardLayout from './DashboardLayout';
+import SecureImage from '../components/SecureImage';
 import '../roles.css';
 
 export default function MLEngineerDashboard() {
@@ -304,57 +305,111 @@ export default function MLEngineerDashboard() {
           </div>
 
           <div style={{ overflowX: 'auto' }}>
-            <table className="cases-table" style={{ width: '100%', borderCollapse: 'collapse' }}>
+            <table className="cases-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.85rem' }}>
               <thead>
                 <tr style={{ background: 'var(--color-bg)', textAlign: 'left', borderBottom: '1px solid var(--color-border)' }}>
                   <th style={{ padding: '10px 14px' }}>Experiment ID</th>
                   <th style={{ padding: '10px 14px' }}>Architecture</th>
-                  <th style={{ padding: '10px 14px' }}>Input Tensor</th>
-                  <th style={{ padding: '10px 14px' }}>Training Dataset Target</th>
-                  <th style={{ padding: '10px 14px' }}>Purpose</th>
-                  <th style={{ padding: '10px 14px' }}>Accuracy</th>
-<th style={{ padding: '10px 14px' }}>Macro-F1</th>
-<th style={{ padding: '10px 14px', textAlign: 'right' }}>Status</th>
+                  <th style={{ padding: '10px 14px' }}>Val Acc / F1</th>
+                  <th style={{ padding: '10px 14px' }}>Test Accuracy</th>
+                  <th style={{ padding: '10px 14px' }}>Test Macro-F1</th>
+                  <th style={{ padding: '10px 14px' }}>Weighted F1</th>
+                  <th style={{ padding: '10px 14px' }}>Bal Acc / MCC / AUC</th>
+                  <th style={{ padding: '10px 14px' }}>Latency (ms/img)</th>
+                  <th style={{ padding: '10px 14px' }}>Parameters</th>
+                  <th style={{ padding: '10px 14px' }}>Ckpt (MB)</th>
+                  <th style={{ padding: '10px 14px', textAlign: 'right' }}>Status</th>
                 </tr>
               </thead>
               <tbody>
                 {experiments.map((exp) => (
-                  <tr key={exp.experiment_id} style={{ borderBottom: '1px solid var(--color-border)' }}>
-                    <td style={{ padding: '12px 14px', fontFamily: 'var(--font-mono)', fontWeight: 700, fontSize: '0.85rem', color: '#d97706' }}>
+                  <tr
+                    key={exp.experiment_id}
+                    style={{
+                      borderBottom: '1px solid var(--color-border)',
+                      background: exp.new_architecture ? 'rgba(124,58,237,0.04)' : 'transparent',
+                    }}
+                  >
+                    <td style={{ padding: '12px 14px', fontFamily: 'var(--font-mono)', fontWeight: 700, fontSize: '0.82rem', color: '#d97706' }}>
                       {exp.experiment_id}
+                      {exp.recommended_baseline && (
+                        <span style={{ marginLeft: '6px', background: '#059669', color: '#fff', borderRadius: '4px', padding: '1px 6px', fontSize: '0.68rem', fontFamily: 'sans-serif', fontWeight: 600 }}>
+                          RECOMMENDED
+                        </span>
+                      )}
+                      {exp.new_architecture && exp.status === 'Evaluated' && (
+                        <span style={{ marginLeft: '6px', background: '#7c3aed', color: '#fff', borderRadius: '4px', padding: '1px 6px', fontSize: '0.68rem', fontFamily: 'sans-serif', fontWeight: 600 }}>
+                          NEW ARCH
+                        </span>
+                      )}
                     </td>
                     <td style={{ padding: '12px 14px', fontWeight: 600 }}>
                       {exp.model_architecture}
-                      <div style={{ fontSize: '0.75rem', color: 'var(--color-text-3)' }}>Backbone: {exp.backbone}</div>
+                      <div style={{ fontSize: '0.74rem', color: 'var(--color-text-3)' }}>
+                        Backbone: {exp.backbone} ({exp.target_resolution || '224×224×3'})
+                        {exp.status_note ? ` — ${exp.status_note}` : ''}
+                      </div>
                     </td>
-                    <td style={{ padding: '12px 14px' }}>
-                      <span className="badge badge-blue">{exp.target_resolution}</span>
+                    <td style={{ padding: '12px 14px', fontSize: '0.82rem' }}>
+                      {typeof exp.val_accuracy === 'number'
+                        ? `${(exp.val_accuracy * 100).toFixed(2)}% / ${exp.val_macro_f1?.toFixed(4)}`
+                        : <span style={{ color: 'var(--color-text-3)' }}>—</span>}
                     </td>
-                    <td style={{ padding: '12px 14px', fontSize: '0.85rem' }}>
-                      {exp.training_dataset}
-                    </td>
-                    <td style={{ padding: '12px 14px', fontSize: '0.85rem', color: 'var(--color-text-2)' }}>
-                      {exp.purpose}
-                    </td>
-                    <td style={{ padding: '12px 14px' }}>
+                    <td style={{ padding: '12px 14px', fontWeight: 600, color: '#059669' }}>
                       {typeof exp.accuracy === 'number'
                         ? `${(exp.accuracy * 100).toFixed(2)}%`
-                        : '?'}
+                        : <span style={{ color: 'var(--color-text-3)' }}>—</span>}
                     </td>
                     <td style={{ padding: '12px 14px' }}>
                       {typeof exp.macro_f1 === 'number'
                         ? `${(exp.macro_f1 * 100).toFixed(2)}%`
-                        : '?'}
+                        : <span style={{ color: 'var(--color-text-3)' }}>—</span>}
+                    </td>
+                    <td style={{ padding: '12px 14px' }}>
+                      {typeof exp.weighted_f1 === 'number'
+                        ? `${(exp.weighted_f1 * 100).toFixed(2)}%`
+                        : <span style={{ color: 'var(--color-text-3)' }}>—</span>}
+                    </td>
+                    <td style={{ padding: '12px 14px', fontSize: '0.80rem', fontFamily: 'var(--font-mono)' }}>
+                      {typeof exp.balanced_accuracy === 'number'
+                        ? `${(exp.balanced_accuracy * 100).toFixed(1)}% / ${exp.mcc?.toFixed(3)} / ${exp.roc_auc_ovr_macro?.toFixed(3)}`
+                        : <span style={{ color: 'var(--color-text-3)' }}>—</span>}
+                    </td>
+                    <td style={{ padding: '12px 14px', fontFamily: 'var(--font-mono)' }}>
+                      {typeof exp.latency_ms_per_image === 'number'
+                        ? `${exp.latency_ms_per_image.toFixed(2)}`
+                        : <span style={{ color: 'var(--color-text-3)' }}>—</span>}
+                    </td>
+                    <td style={{ padding: '12px 14px', fontFamily: 'var(--font-mono)' }}>
+                      {typeof exp.num_parameters === 'number'
+                        ? exp.num_parameters.toLocaleString()
+                        : <span style={{ color: 'var(--color-text-3)' }}>—</span>}
+                    </td>
+                    <td style={{ padding: '12px 14px', fontFamily: 'var(--font-mono)' }}>
+                      {typeof exp.checkpoint_size_mb === 'number'
+                        ? `${exp.checkpoint_size_mb}`
+                        : <span style={{ color: 'var(--color-text-3)' }}>—</span>}
                     </td>
                     <td style={{ padding: '12px 14px', textAlign: 'right' }}>
-                      <span className="badge badge-yellow" style={{ fontSize: '0.78rem' }}>
-                        {exp.status}
+                      <span className={`badge ${exp.status === 'Evaluated' ? 'badge-green' : exp.status === 'Deferred' ? 'badge-gray' : 'badge-yellow'}`} style={{ fontSize: '0.78rem' }}>
+                        {exp.status || 'Pending'}
                       </span>
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
+          </div>
+          {/* Architecture comparison note */}
+          <div style={{ padding: '0.75rem 1.25rem', fontSize: '0.78rem', color: 'var(--color-text-3)', borderTop: '1px solid var(--color-border)' }}>
+            <strong style={{ color: 'var(--color-text-2)' }}>Requirement 6 — Multiple CNN Architectures:</strong>{' '}
+            {experiments.filter(e => e.status === 'Evaluated').length >= 2
+              ? `${experiments.filter(e => e.status === 'Evaluated').map(e => e.backbone).join(' vs. ')} evaluated on identical PAD-UFES-20 patient-level splits (329 test images).`
+              : 'Additional architecture evaluation pending.'}
+            {experiments.some(e => e.status === 'Deferred') && (
+              <span> Deferred: {experiments.filter(e => e.status === 'Deferred').map(e => e.backbone).join(', ')} (CPU resource constraints).</span>
+            )}
+            {' '}Research use only.
           </div>
         </div>
       )}
@@ -396,6 +451,38 @@ export default function MLEngineerDashboard() {
           <p>
             Classes: {metricsInfo?.classes?.join(', ') || 'Unavailable'}
           </p>
+
+          {/* Visual Evaluation & Comparison Artifacts */}
+          <div style={{ marginTop: '1.5rem', paddingTop: '1.25rem', borderTop: '1px solid var(--color-border)' }}>
+            <h4 style={{ margin: '0 0 0.75rem', fontSize: '1rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <BarChart3 size={18} color="#f59e0b" />
+              Comparison Charts, Confusion Matrices, ROC Curves &amp; Training Curves
+            </h4>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '1rem' }}>
+              {[
+                { key: 'comparison_chart', title: 'Multi-Architecture Performance & CPU Latency' },
+                { key: 'mv3_training_curves', title: 'MobileNet-V3-Large 5-Epoch Training Curves' },
+                { key: 'swin_t_training_curves', title: 'Swin-T Vision Transformer Training Curves' },
+                { key: 'eff_confusion_matrix', title: 'EfficientNet-B0 Test Confusion Matrix (n=329)' },
+                { key: 'mv3_confusion_matrix', title: 'MobileNet-V3-Large Test Confusion Matrix (n=329)' },
+                { key: 'swin_t_confusion_matrix', title: 'Swin-T Transformer Test Confusion Matrix (n=329)' },
+                { key: 'ensemble_confusion_matrix', title: 'Soft-Voting Ensemble Test Confusion Matrix (n=329)' },
+                { key: 'eff_roc_curves', title: 'EfficientNet-B0 One-vs-Rest ROC Curves' },
+                { key: 'mv3_roc_curves', title: 'MobileNet-V3-Large One-vs-Rest ROC Curves' },
+                { key: 'swin_t_roc_curves', title: 'Swin-T Transformer One-vs-Rest ROC Curves' },
+                { key: 'ensemble_roc_curves', title: 'Soft-Voting Ensemble One-vs-Rest ROC Curves' },
+              ].map((art) => (
+                <div key={art.key} style={{ background: 'var(--color-bg)', border: '1px solid var(--color-border)', borderRadius: '8px', padding: '0.75rem' }}>
+                  <div style={{ fontSize: '0.82rem', fontWeight: 600, marginBottom: '0.5rem' }}>{art.title}</div>
+                  <SecureImage
+                    src={mlApi.getArtifactUrl(art.key)}
+                    alt={art.title}
+                    style={{ width: '100%', height: 'auto', borderRadius: '6px', display: 'block' }}
+                  />
+                </div>
+              ))}
+            </div>
+          </div>
         </section>
       )}
     </DashboardLayout>

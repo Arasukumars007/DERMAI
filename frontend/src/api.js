@@ -1,47 +1,92 @@
 // Centralized API service module for DermAI Multi-Role Architecture
-const API_BASE = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
+const API_BASE = (import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000').replace(/\/+$/, '');
 
 function getToken() {
   return localStorage.getItem('dermai_token') || '';
 }
 
+function isLocalApiBase() {
+  return API_BASE.includes('127.0.0.1') || API_BASE.includes('localhost');
+}
+
+function _sanitizeHttpErrorMessage(status, data, rawText = '') {
+  let message = '';
+  if (typeof data?.detail === 'string') {
+    message = data.detail;
+  } else if (Array.isArray(data?.detail)) {
+    message = data.detail
+      .map((item) => item?.msg || JSON.stringify(item))
+      .join('; ');
+  } else if (data?.detail && typeof data.detail === 'object') {
+    message = JSON.stringify(data.detail);
+  } else if (rawText && !rawText.trim().startsWith('<')) {
+    message = rawText.trim().slice(0, 240);
+  }
+
+  if (status === 502 || status === 503 || status === 504) {
+    return (
+      message ||
+      `The AI backend service is temporarily unavailable or restarting (HTTP ${status}). Your case was saved safely — please retry in a few seconds.`
+    );
+  }
+  if (status >= 500) {
+    return (
+      message ||
+      `A server error occurred while processing the request (HTTP ${status}). Please try again.`
+    );
+  }
+  return message || `Request failed (${status})`;
+}
+
 async function request(path, options = {}) {
-  const headers = { ...(options.headers || {}) };
+  const { timeoutMs = 60000, ...fetchOptions } = options;
+  const headers = { ...(fetchOptions.headers || {}) };
   const token = getToken();
 
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
 
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   let response;
 
   try {
     response = await fetch(`${API_BASE}${path}`, {
-      ...options,
+      ...fetchOptions,
       headers,
+      signal: controller.signal,
     });
-  } catch {
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error(
+        `Request timed out after ${Math.round(timeoutMs / 1000)}s waiting for DermAI backend. Cold model startup or large images may take longer; please retry.`
+      );
+    }
+    if (isLocalApiBase()) {
+      throw new Error(
+        'Cannot connect to the local DermAI backend. Check that FastAPI is running.'
+      );
+    }
     throw new Error(
-      'Cannot connect to DermAI backend. Check that FastAPI is running on port 8000.'
+      'Cannot reach the DermAI backend. The server may be waking up, restarting, or experiencing a transient network issue. Please retry.'
     );
+  } finally {
+    clearTimeout(timeoutId);
   }
 
-  const data = await response.json().catch(() => ({}));
+  const rawText = await response.text().catch(() => '');
+  let data = {};
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = {};
+    }
+  }
 
   if (!response.ok) {
-    let message = `Request failed (${response.status})`;
-
-    if (typeof data.detail === 'string') {
-      message = data.detail;
-    } else if (Array.isArray(data.detail)) {
-      message = data.detail
-        .map((item) => item.msg || JSON.stringify(item))
-        .join('; ');
-    } else if (data.detail && typeof data.detail === 'object') {
-      message = JSON.stringify(data.detail);
-    }
-
-    const error = new Error(message);
+    const error = new Error(_sanitizeHttpErrorMessage(response.status, data, rawText));
     error.status = response.status;
     throw error;
   }
@@ -49,6 +94,8 @@ async function request(path, options = {}) {
   return data;
 }
 // ---- Role Path Helper -----------------------------------
+export const IS_DEMO_UI_ENABLED = import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEMO === 'true';
+
 export const ROLE_CONFIG = {
   patient: {
     id: 'patient',
@@ -60,8 +107,7 @@ export const ROLE_CONFIG = {
     description: 'Personal skin-image cases, direct upload, and preprocessing status',
     icon: 'User',
     badgeColor: '#0ea5e9',
-    demoEmail: 'patient@dermai.local',
-    demoPassword: 'Patient123!',
+    ...(IS_DEMO_UI_ENABLED ? { demoEmail: 'patient@dermai.local', demoPassword: 'Patient123!' } : {}),
   },
   clinician: {
     id: 'clinician',
@@ -73,8 +119,7 @@ export const ROLE_CONFIG = {
     description: 'Authorized patient cases, clinical review tools, and case notes',
     icon: 'Stethoscope',
     badgeColor: '#10b981',
-    demoEmail: 'clinician@dermai.local',
-    demoPassword: 'clinician123!',
+    ...(IS_DEMO_UI_ENABLED ? { demoEmail: 'clinician@dermai.local', demoPassword: 'clinician123!' } : {}),
   },
   researcher: {
     id: 'researcher',
@@ -86,8 +131,7 @@ export const ROLE_CONFIG = {
     description: 'Approved research datasets, anonymized case records, and export',
     icon: 'FlaskConical',
     badgeColor: '#8b5cf6',
-    demoEmail: 'researcher@dermai.local',
-    demoPassword: 'researcher123!',
+    ...(IS_DEMO_UI_ENABLED ? { demoEmail: 'researcher@dermai.local', demoPassword: 'researcher123!' } : {}),
   },
   ml_engineer: {
     id: 'ml_engineer',
@@ -99,8 +143,7 @@ export const ROLE_CONFIG = {
     description: 'Dataset management, model experiments, and model evaluation metrics',
     icon: 'Cpu',
     badgeColor: '#f59e0b',
-    demoEmail: 'ml@dermai.local',
-    demoPassword: 'MlEngineer123!',
+    ...(IS_DEMO_UI_ENABLED ? { demoEmail: 'ml@dermai.local', demoPassword: 'MlEngineer123!' } : {}),
   },
   admin: {
     id: 'admin',
@@ -112,8 +155,7 @@ export const ROLE_CONFIG = {
     description: 'User management, role assignment, access control, and audit logs',
     icon: 'Shield',
     badgeColor: '#ef4444',
-    demoEmail: 'admin@dermai.local',
-    demoPassword: 'Admin123!',
+    ...(IS_DEMO_UI_ENABLED ? { demoEmail: 'admin@dermai.local', demoPassword: 'Admin123!' } : {}),
   },
 };
 
@@ -186,12 +228,27 @@ export const casesApi = {
   uploadImage: (caseId, file) => {
     const form = new FormData();
     form.append('image', file);
-    return request(`/cases/${caseId}/image`, { method: 'POST', body: form });
+    return request(`/cases/${caseId}/image`, { method: 'POST', body: form, timeoutMs: 120000 });
   },
 
   getImageUrl: (filename) => {
     if (!filename) return '';
     return `${API_BASE}/uploads/${filename}`;
+  },
+
+  downloadReport: async (caseId, format = 'json') => {
+    const response = await fetch(
+      `${API_BASE}/cases/${caseId}/report?format=${encodeURIComponent(format)}`,
+      {
+        headers: {
+          Authorization: `Bearer ${getToken()}`,
+        },
+      }
+    );
+    if (!response.ok) {
+      throw new Error(`Report download failed (${response.status})`);
+    }
+    return response.blob();
   },
 };
 
@@ -199,6 +256,7 @@ export const casesApi = {
 
 // ---- AI Prediction API ----------------------------------
 export const aiApi = {
+  health: () => request('/health', { timeoutMs: 25000 }),
 
   gradcam: (file) => {
     const form = new FormData();
@@ -207,23 +265,44 @@ export const aiApi = {
     return request('/ai/gradcam', {
       method: 'POST',
       body: form,
+      timeoutMs: 120000,
     });
   },
 
-  predict: (file, caseId) => {
+  predict: (file, caseId, options = {}) => {
     const form = new FormData();
     form.append('image', file);
     form.append('case_id', String(caseId));
+    if (options.idempotencyKey) {
+      form.append('idempotency_key', String(options.idempotencyKey));
+    }
+    if (options.forceReanalyze) {
+      form.append('force_reanalyze', 'true');
+    }
 
     return request('/predict', {
       method: 'POST',
       body: form,
+      timeoutMs: 120000,
     });
   },
 
 
   getPrediction: (caseId) =>
     request(`/cases/${caseId}/prediction`),
+
+  getPredictions: (caseId) =>
+    request(`/cases/${caseId}/predictions`),
+};
+
+// ---- In-App Notifications API ---------------------------
+export const notificationsApi = {
+  list: (unreadOnly = false) =>
+    request(`/notifications${unreadOnly ? '?unread_only=true' : ''}`),
+  markRead: (notifId) =>
+    request(`/notifications/${notifId}/read`, { method: 'PATCH' }),
+  markAllRead: () =>
+    request('/notifications/read-all', { method: 'PATCH' }),
 };
 
 // ---- Clinician API --------------------------------------
@@ -269,6 +348,7 @@ export const mlApi = {
   getPipelineStatus: () => request('/ml/pipeline/status'),
   getExperiments: () => request('/ml/experiments'),
   getMetrics: () => request('/ml/metrics'),
+  getArtifactUrl: (name) => `${API_BASE}/ml/artifacts/${encodeURIComponent(name)}`,
 };
 
 // ---- Administrator API ----------------------------------
@@ -315,6 +395,13 @@ export const adminApi = {
   getSystemHealth: () => request('/admin/system-health'),
 
   listAllCases: () => request('/admin/cases'),
+
+  assignCase: (caseId, clinicianId) =>
+    request(`/admin/cases/${caseId}/assign`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clinician_id: clinicianId }),
+    }),
 
   getStorage: () => request('/admin/storage'),
 };

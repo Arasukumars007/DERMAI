@@ -31,16 +31,26 @@ class Case(Base):
     image_filename = Column(String(255), nullable=True)
     processed_filename = Column(String(255), nullable=True)
     image_quality_status = Column(String(40), default="not_assessed")
+    image_quality_details = Column(JSON, nullable=True)
+    localization_status = Column(String(50), default="not_attempted", nullable=True)
+    localization_method = Column(String(160), nullable=True)
+    localization_failure_reason = Column(Text, nullable=True)
+    lesion_bbox = Column(JSON, nullable=True)
+    mask_filename = Column(String(255), nullable=True)
+    overlay_filename = Column(String(255), nullable=True)
+    roi_filename = Column(String(255), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     owner_id = Column(Integer, ForeignKey("users.id"), nullable=False)
 
-    # Clinical Review Extensions
+    # Clinical Review & Assignment Extensions
+    assigned_clinician_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
     clinical_status = Column(String(50), default="pending_review", nullable=False)
     clinician_notes = Column(Text, nullable=True)
     reviewed_by_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     reviewed_at = Column(DateTime, nullable=True)
 
     owner = relationship("User", back_populates="cases", foreign_keys=[owner_id])
+    assigned_clinician = relationship("User", foreign_keys=[assigned_clinician_id])
     reviewer = relationship("User", foreign_keys=[reviewed_by_id])
 
     @property
@@ -93,10 +103,26 @@ class Prediction(Base):
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
 
     model_name = Column(String(100), default="EfficientNet-B0", nullable=False)
+    model_version = Column(String(100), nullable=True)
+    image_version = Column(String(255), nullable=True)
+    idempotency_key = Column(String(128), nullable=True, index=True)
     predicted_class = Column(String(20), nullable=False)
     confidence = Column(Float, nullable=False)
 
     # Stores all six class probabilities as JSON
     class_probabilities = Column(JSON, nullable=False)
 
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class Notification(Base):
+    __tablename__ = "notifications"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    case_id = Column(Integer, ForeignKey("cases.id"), nullable=True, index=True)
+    event_type = Column(String(60), nullable=False, index=True)
+    title = Column(String(160), nullable=False)
+    message = Column(Text, nullable=False)
+    is_read = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

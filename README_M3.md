@@ -122,5 +122,23 @@ The selected baseline checkpoint was evaluated on the 329-image test split.
 | Test images | 329 |
 | Correct classifications | 237 |
 | Accuracy | **72.04%** |
-| Macro precision | Not reported as an aggregate |
-| Macro-F1 | **66.06%**
+| Macro precision | 66.18% |
+| Macro-F1 | **66.06%** |
+
+---
+
+## 7. Milestone 3 Multi-Paradigm Expansion (CNN vs. Swin-T Transformer vs. Ensemble)
+
+All models below were evaluated after training on the exact same held-out 329-image test set (`test.csv`), with selection weights derived strictly from `val.csv` (`329` images):
+
+| Architecture | Role / Paradigm | Status | Val Acc | Val Macro F1 | Test Acc | Test Macro F1 | Test Weighted F1 | OvR Macro AUC | CPU Latency |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **EfficientNet-B0 Baseline** | Active Single Baseline (CNN) | **Evaluated** | `71.12%` | **`0.6586`** | `72.04%` | `0.6606` | `0.7197` | `0.9034` | `297.96 ms/img` |
+| **MobileNet-V3-Large (5-Epoch)** | Lightweight CNN | **Evaluated** | `67.78%` | `0.5989` | `69.91%` | `0.6193` | `0.6884` | `0.9179` | **`196.37 ms/img`** |
+| **Swin-T (Frozen + Linear Head)** | Vision Transformer | **Evaluated** | `58.66%` | `0.5343` | `61.09%` | `0.5430` | `0.6272` | `0.8731` | `425.05 ms/img` |
+| **Validation-Weighted Ensemble** | Soft-Voting (EffNet + MV3 + Swin-T) | **Evaluated** | `71.43%` | `0.6403` | **`72.34%`** | **`0.6844`** | **`0.7201`** | **`0.9303`** | `919.37 ms/img` |
+| **ResNet-50** | Deep Residual CNN | **Deferred** | — | — | — | — | — | — | Deferred (CPU limits) |
+
+- Ensemble weights derived from validation macro-F1: `[0.3676, 0.3342, 0.2982]` (`EfficientNet-B0`, `MobileNet-V3-Large`, `Swin-T`).
+- Production `/predict` and `/ai/gradcam` retain `EfficientNet-B0` (`model_version: "1.0.0-efficientnet_b0_best"`) for single-model validation Macro-F1 superiority and CPU responsiveness, returning top-3 calibrated predictions (`top_predictions`), latency telemetry (`inference_ms`), and Grad-CAM target-layer attribution (`features[-1]`).
+- Full details: [docs/MILESTONE3_REPORT.md](docs/MILESTONE3_REPORT.md) and [docs/MODEL_COMPARISON.md](docs/MODEL_COMPARISON.md).

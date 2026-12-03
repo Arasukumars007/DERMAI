@@ -5,7 +5,7 @@ import {
   ArrowRight, Microscope, CheckCircle2, Key, Sparkles, ArrowLeft
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { ROLE_CONFIG, getRoleDashboardPath } from '../api';
+import { ROLE_CONFIG, IS_DEMO_UI_ENABLED, getRoleDashboardPath } from '../api';
 import '../roles.css';
 
 export default function RolePortalPage() {
@@ -134,47 +134,51 @@ export default function RolePortalPage() {
                   <ArrowRight size={16} />
                 </Link>
 
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  style={{ fontSize: '0.78rem', color: 'var(--color-text-3)', padding: '4px' }}
-                  onClick={() => handleQuickRole(role.id)}
-                  title={`Direct 1-click test login as ${role.shortName}`}
-                >
-                  ⚡ Fast 1-Click Demo Login
-                </button>
+                {IS_DEMO_UI_ENABLED && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    style={{ fontSize: '0.78rem', color: 'var(--color-text-3)', padding: '4px' }}
+                    onClick={() => handleQuickRole(role.id)}
+                    title={`Direct 1-click test login as ${role.shortName}`}
+                  >
+                    ⚡ Fast 1-Click Demo Login
+                  </button>
+                )}
               </div>
             </div>
           ))}
         </div>
 
-        {/* Instant Demo Accounts Reference Box */}
-        <div className="demo-accounts-bar">
-          <div className="demo-accounts-header">
-            <div className="demo-accounts-title">
-              <Key size={18} color="var(--color-primary)" />
-              <span>Pre-Configured Demo Test Accounts</span>
+        {/* Instant Demo Accounts Reference Box (dev only) */}
+        {IS_DEMO_UI_ENABLED && (
+          <div className="demo-accounts-bar">
+            <div className="demo-accounts-header">
+              <div className="demo-accounts-title">
+                <Key size={18} color="var(--color-primary)" />
+                <span>Pre-Configured Demo Test Accounts</span>
+              </div>
+              <span style={{ fontSize: '0.8rem', color: 'var(--color-text-3)' }}>
+                Click any pill below to test instant authentication
+              </span>
             </div>
-            <span style={{ fontSize: '0.8rem', color: 'var(--color-text-3)' }}>
-              Click any pill below to test instant authentication
-            </span>
-          </div>
 
-          <div className="demo-pills-row">
-            {rolesList.map((r) => (
-              <button
-                key={r.id}
-                type="button"
-                className="demo-pill"
-                onClick={() => handleQuickRole(r.id)}
-              >
-                <span className="demo-pill-dot" style={{ background: r.accentColor }} />
-                <strong>{r.shortName}:</strong>
-                <span>{r.demoEmail}</span>
-              </button>
-            ))}
+            <div className="demo-pills-row">
+              {rolesList.map((r) => (
+                <button
+                  key={r.id}
+                  type="button"
+                  className="demo-pill"
+                  onClick={() => handleQuickRole(r.id)}
+                >
+                  <span className="demo-pill-dot" style={{ background: r.accentColor }} />
+                  <strong>{r.shortName}:</strong>
+                  <span>{r.demoEmail}</span>
+                </button>
+              ))}
+            </div>
           </div>
-        </div>
+        )}
       </main>
 
       {/* Footer Disclaimer */}

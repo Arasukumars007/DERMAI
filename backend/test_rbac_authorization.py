@@ -11,12 +11,24 @@ Verifies:
 8. Account Deactivation Enforcement
 """
 
+import os
+import shutil
 import sys
+import tempfile
+from pathlib import Path
+
 try:
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
     pass
+
+# Use isolated temporary SQLite database and uploads so regression runs never touch repo files
+_TMP_RBAC_DIR = Path(tempfile.mkdtemp(prefix="dermai_rbac_test_"))
+os.environ["APP_ENV"] = "development"
+os.environ["STORAGE_BACKEND"] = "local"
+os.environ["DATABASE_URL"] = f"sqlite:///{(_TMP_RBAC_DIR / 'rbac_test.db').as_posix()}"
+os.environ["UPLOAD_DIR"] = str(_TMP_RBAC_DIR / "uploads")
 
 from starlette.testclient import TestClient
 from app.main import app
@@ -64,7 +76,7 @@ def run_rbac_tests():
     details = []
 
     for role, (email, pw) in demo_credentials.items():
-        resp = client.post("/auth/login", data={"email": email, "password": pw})
+        resp = client.post("/auth/login", json={"email": email, "password": pw})
         if resp.status_code == 200 and "access_token" in resp.json() and resp.json().get("role") == role:
             tokens[role] = resp.json()["access_token"]
             details.append(f"{role.upper():12}: Token issued, verified role='{resp.json().get('role')}'")
@@ -163,21 +175,27 @@ def run_rbac_tests():
         print_test(total, "ML Engineer Pipeline Telemetry", False,
                    f"ML: {r_ml_pipe.status_code}, Patient: {r_ml_pat.status_code}")
 
-    # Test 8: Medical AI Safety Guarantee (GET /ml/metrics)
+    # Test 8: Medical AI Safety & RBAC Verification (GET /ml/metrics)
     total += 1
     r_metrics = client.get("/ml/metrics", headers=headers["ml_engineer"])
-    if r_metrics.status_code == 200:
+    r_metrics_pat = client.get("/ml/metrics", headers=headers["patient"])
+    if r_metrics.status_code == 200 and r_metrics_pat.status_code == 403:
         mData = r_metrics.json()
-        has_safety_notice = "Medical Safety Requirement" in mData.get("medical_safety_notice", "")
-        no_active_model = mData.get("active_deep_learning_model") is None
-        if has_safety_notice and no_active_model:
-            print_test(total, "Medical AI Safety Verification (No Unvalidated Predictions)", True,
-                       f"Status: {mData.get('status')}\nActive Model: None (Milestone 1 Scope Strictly Enforced)\nSafety Notice: Verified")
+        notice = mData.get("medical_safety_notice", "")
+        has_safety_notice = (
+            "do not establish clinical safety" in notice.lower()
+            or "Medical Safety Requirement" in notice
+        )
+        has_valid_model = mData.get("active_deep_learning_model") in (None, "EfficientNet-B0")
+        if has_safety_notice and has_valid_model:
+            print_test(total, "Medical AI Safety & RBAC Verification (GET /ml/metrics)", True,
+                       f"Status: {mData.get('status')} | Active Model: {mData.get('active_deep_learning_model')}\n"
+                       f"Patient: Status 403 Forbidden\nSafety Notice: Verified")
             passed += 1
         else:
-            print_test(total, "Medical AI Safety Verification", False, f"Notice: {has_safety_notice}, Model: {no_active_model}")
+            print_test(total, "Medical AI Safety & RBAC Verification", False, f"Notice: {has_safety_notice}, Model: {mData.get('active_deep_learning_model')}")
     else:
-        print_test(total, "Medical AI Safety Verification", False, f"Status: {r_metrics.status_code}")
+        print_test(total, "Medical AI Safety & RBAC Verification", False, f"ML: {r_metrics.status_code}, Patient: {r_metrics_pat.status_code}")
 
     # Test 9: Administrator Statistics & User Governance (GET /admin/stats)
     total += 1
@@ -224,7 +242,7 @@ def run_rbac_tests():
             "password": "PatientB123!",
             "role": "patient"
         })
-        r_tok_b = client.post("/auth/login", data={"email": "patient_b@dermai.local", "password": "PatientB123!"})
+        r_tok_b = client.post("/auth/login", json={"email": "patient_b@dermai.local", "password": "PatientB123!"})
         tok_b = r_tok_b.json().get("access_token")
         headers_b = {"Authorization": f"Bearer {tok_b}"}
 
@@ -261,5 +279,8 @@ def run_rbac_tests():
     return passed == total
 
 if __name__ == "__main__":
-    success = run_rbac_tests()
+    try:
+        success = run_rbac_tests()
+    finally:
+        shutil.rmtree(_TMP_RBAC_DIR, ignore_errors=True)
     sys.exit(0 if success else 1)
