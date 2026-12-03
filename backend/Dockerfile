@@ -31,7 +31,6 @@ COPY training/outputs/experiment1/experiment1_training_curves.png /app/training/
 
 WORKDIR /app/backend
 
-ENV DATABASE_URL=sqlite:////app/data/dermai.db
 ENV UPLOAD_DIR=/app/backend/uploads
 ENV OMP_NUM_THREADS=1
 ENV MKL_NUM_THREADS=1

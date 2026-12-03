@@ -20,7 +20,15 @@ services:
       - key: CORS_ORIGINS
         sync: false
       - key: DATABASE_URL
-        value: sqlite:////app/data/dermai.db
+        sync: false
+      - key: STORAGE_BACKEND
+        value: supabase
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: dermai-uploads
       - key: UPLOAD_DIR
         value: /app/backend/uploads
       - key: MODEL_CHECKPOINT_PATH

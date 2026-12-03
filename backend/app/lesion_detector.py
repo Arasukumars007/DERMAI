@@ -726,9 +726,15 @@ def detect_lesion(
             overlay_filename = f"{prefix}_overlay.png"
             roi_filename = f"{prefix}_roi.jpg"
 
-            mask_img.save(out_path / mask_filename, format="PNG")
-            overlay_img.save(out_path / overlay_filename, format="PNG")
-            roi_img.save(out_path / roi_filename, format="JPEG", quality=95)
+            mask_img.save(out_path / mask_filename, format="PNG", optimize=True)
+            overlay_img.save(out_path / overlay_filename, format="PNG", optimize=True)
+            roi_path = out_path / roi_filename
+            roi_img.save(roi_path, format="JPEG", quality=92, optimize=True)
+            if roi_path.stat().st_size > 10 * 1024 * 1024:
+                for q in (84, 75, 65):
+                    roi_img.save(roi_path, format="JPEG", quality=q, optimize=True)
+                    if roi_path.stat().st_size <= 10 * 1024 * 1024:
+                        break
 
             mask_img.close()
             overlay_img.close()

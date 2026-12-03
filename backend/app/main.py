@@ -32,7 +32,20 @@ load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 
 
-from .database import Base, engine, get_db
+import tempfile
+
+from .database import Base, engine, get_db, get_database_backend_info
+
+from .storage import (
+    validate_storage_configuration,
+    save_file_from_path,
+    delete_files as delete_stored_files,
+    read_bytes as read_stored_bytes,
+    stream_image_response,
+    sanitize_filename as sanitize_stored_filename,
+    get_storage_info,
+    get_storage_backend,
+)
 
 from .models import User, Case, AuditLog, Prediction, Notification
 
@@ -77,9 +90,9 @@ from .init_db import run_migrations_and_seed
 
 
 
-# Ensure schema migrations and seeds are executed
-
+# Ensure schema migrations, seeds, and persistent storage config are valid
 run_migrations_and_seed()
+validate_storage_configuration()
 
 
 
@@ -325,7 +338,7 @@ MAX_IMAGE_DIM = 8192
 ALLOWED_PIL_FORMATS = {"JPEG", "PNG", "WEBP"}
 
 
-def process_and_save_image(raw_bytes: bytes, filename: str = "upload.jpg"):
+def process_and_save_image(raw_bytes: bytes, filename: str = "upload.jpg", target_dir: Path | None = None):
     """
     Standardized DermAI display preprocessing:
     1. Validate size (<= 10 MB), decode & verify actual image content (JPEG/PNG/WEBP),
@@ -338,6 +351,9 @@ def process_and_save_image(raw_bytes: bytes, filename: str = "upload.jpg"):
     if not raw_bytes or len(raw_bytes) > 10 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="Image must be non-empty and at most 10 MB")
 
+    out_dir = Path(target_dir).resolve() if target_dir is not None else UPLOAD_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+
     unique_id = uuid.uuid4().hex
     orig_ext = Path(filename).suffix.lower() if filename else ".jpg"
     if orig_ext not in {".jpg", ".jpeg", ".png", ".webp"}:
@@ -345,8 +361,8 @@ def process_and_save_image(raw_bytes: bytes, filename: str = "upload.jpg"):
 
     original_name = f"{unique_id}_original{orig_ext}"
     processed_name = f"{unique_id}_preprocessed.png"
-    original_path = UPLOAD_DIR / original_name
-    processed_path = UPLOAD_DIR / processed_name
+    original_path = out_dir / original_name
+    processed_path = out_dir / processed_name
 
     try:
         from io import BytesIO
@@ -375,7 +391,19 @@ def process_and_save_image(raw_bytes: bytes, filename: str = "upload.jpg"):
                     detail=f"Image resolution {w}x{h} exceeds maximum {MAX_IMAGE_DIM}x{MAX_IMAGE_DIM} pixels.",
                 )
 
-            im.save(original_path, quality=95)
+            im.save(original_path, quality=92, optimize=True)
+            # Ensure re-encoded original image stays strictly within the 10 MB storage bucket object limit
+            if original_path.stat().st_size > 10 * 1024 * 1024:
+                if orig_ext in {".jpg", ".jpeg", ".webp"}:
+                    for q in (86, 78, 70):
+                        im.save(original_path, quality=q, optimize=True)
+                        if original_path.stat().st_size <= 10 * 1024 * 1024:
+                            break
+                if original_path.stat().st_size > 10 * 1024 * 1024:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Processed image exceeds the 10 MB storage object limit. Please upload a more compressed image.",
+                    )
 
             # Thumbnail resize keeping aspect ratio
             im_copy = im.copy()
@@ -427,22 +455,60 @@ def process_case_image(raw_bytes: bytes, filename: str = "upload.jpg") -> dict:
     1. Standard display preprocessing (process_and_save_image)
     2. Algorithmic Image Quality Assessment (assess_image_quality)
     3. Experimental Lesion Localization (detect_lesion)
+    4. Persists all generated artifacts into private cloud storage when configured
     """
     from .iqa import assess_image_quality
     from .lesion_detector import detect_lesion
 
-    original_name, processed_name = process_and_save_image(raw_bytes, filename)
-    orig_path = UPLOAD_DIR / original_name
+    backend = get_storage_backend()
+    if backend == "local":
+        original_name, processed_name = process_and_save_image(raw_bytes, filename, target_dir=UPLOAD_DIR)
+        orig_path = UPLOAD_DIR / original_name
+        iqa_result = assess_image_quality(orig_path)
+        loc_result = detect_lesion(
+            orig_path,
+            output_dir=UPLOAD_DIR,
+            base_filename=Path(original_name).stem,
+        )
+        return {
+            "original_name": original_name,
+            "processed_name": processed_name,
+            "iqa": iqa_result,
+            "localization": loc_result,
+        }
 
-    # 1. Image Quality Assessment
-    iqa_result = assess_image_quality(orig_path)
+    # Persistent cloud storage mode (Supabase Private Bucket): process inside temp dir & upload atomically
+    uploaded_keys: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="dermai_proc_") as tmp_dir_str:
+        work_dir = Path(tmp_dir_str)
+        original_name, processed_name = process_and_save_image(raw_bytes, filename, target_dir=work_dir)
+        orig_path = work_dir / original_name
+        proc_path = work_dir / processed_name
 
-    # 2. Experimental Lesion Localization
-    loc_result = detect_lesion(
-        orig_path,
-        output_dir=UPLOAD_DIR,
-        base_filename=Path(original_name).stem,
-    )
+        iqa_result = assess_image_quality(orig_path)
+        loc_result = detect_lesion(
+            orig_path,
+            output_dir=work_dir,
+            base_filename=Path(original_name).stem,
+        )
+
+        artifacts_to_upload: list[tuple[Path, str]] = [
+            (orig_path, original_name),
+            (proc_path, processed_name),
+        ]
+        for key in ("mask_filename", "overlay_filename", "roi_filename"):
+            fname = loc_result.get(key)
+            if fname:
+                artifacts_to_upload.append((work_dir / fname, fname))
+
+        try:
+            for artifact_path, artifact_name in artifacts_to_upload:
+                save_file_from_path(artifact_path, artifact_name)
+                uploaded_keys.append(artifact_name)
+        except Exception:
+            if uploaded_keys:
+                delete_stored_files(uploaded_keys, UPLOAD_DIR)
+            raise
 
     return {
         "original_name": original_name,
@@ -488,11 +554,15 @@ def health():
         model_readiness = "remote_configured"
     else:
         model_readiness = "checkpoint_missing"
+    db_info = get_database_backend_info()
+    storage_info = get_storage_info(UPLOAD_DIR)
     return {
         "status": "ok",
         "api_ready": True,
         "service": "DermAI API",
         "version": "1.0.0",
+        "database_backend": db_info["backend"],
+        "storage_backend": storage_info["storage_backend"],
         "model_ready": telemetry["model_loaded"] or telemetry["checkpoint_exists"],
         "model_readiness": model_readiness,
         "model_loaded": telemetry["model_loaded"],
@@ -938,6 +1008,7 @@ async def create_case(
 
 
 
+    uploaded_names: list[str] = []
     if image_file:
 
         raw = await image_file.read()
@@ -966,13 +1037,25 @@ async def create_case(
 
         case.roi_filename = img_info["localization"]["roi_filename"]
 
+        uploaded_names = [
+            name for name in (
+                case.image_filename,
+                case.processed_filename,
+                case.mask_filename,
+                case.overlay_filename,
+                case.roi_filename,
+            ) if name
+        ]
 
-
-    db.add(case)
-
-    db.commit()
-
-    db.refresh(case)
+    try:
+        db.add(case)
+        db.commit()
+        db.refresh(case)
+    except Exception:
+        db.rollback()
+        if uploaded_names:
+            delete_stored_files(uploaded_names, UPLOAD_DIR)
+        raise
 
     if case.image_quality_status == "poor":
         create_notification(
@@ -1228,33 +1311,21 @@ def delete_case(case_id: int, request: Request, db: Session = Depends(get_db), u
 
 
 
-    if case.image_filename:
-
-        try:
-
-            (UPLOAD_DIR / case.image_filename).unlink(missing_ok=True)
-
-        except Exception:
-
-            pass
-
-    if case.processed_filename:
-
-        try:
-
-            (UPLOAD_DIR / case.processed_filename).unlink(missing_ok=True)
-
-        except Exception:
-
-            pass
-
-
+    files_to_remove = [
+        case.image_filename,
+        case.processed_filename,
+        case.mask_filename,
+        case.overlay_filename,
+        case.roi_filename,
+    ]
 
     db.query(Prediction).filter(Prediction.case_id == case.id).delete()
     db.query(Notification).filter(Notification.case_id == case.id).delete()
     db.delete(case)
 
     db.commit()
+
+    delete_stored_files(files_to_remove, UPLOAD_DIR)
 
     record_audit(
 
@@ -1327,6 +1398,14 @@ async def upload_image(
 
 
 
+    old_filenames = [
+        case.image_filename,
+        case.processed_filename,
+        case.mask_filename,
+        case.overlay_filename,
+        case.roi_filename,
+    ]
+
     case.image_filename = img_info["original_name"]
 
     case.processed_filename = img_info["processed_name"]
@@ -1349,9 +1428,26 @@ async def upload_image(
 
     case.roi_filename = img_info["localization"]["roi_filename"]
 
-    db.commit()
+    new_filenames = [
+        name for name in (
+            case.image_filename,
+            case.processed_filename,
+            case.mask_filename,
+            case.overlay_filename,
+            case.roi_filename,
+        ) if name
+    ]
 
-    db.refresh(case)
+    try:
+        db.commit()
+        db.refresh(case)
+    except Exception:
+        db.rollback()
+        delete_stored_files(new_filenames, UPLOAD_DIR)
+        raise
+
+    # Remove replaced artifacts after commit succeeds
+    delete_stored_files(old_filenames, UPLOAD_DIR)
 
     if case.image_quality_status == "poor":
         create_notification(
@@ -2455,52 +2551,38 @@ def admin_system_health(
 
 ):
 
-    # Compute uploads directory size
+    from sqlalchemy import text
 
-    upload_bytes = 0
+    db_connected = False
+    try:
+        db.execute(text("SELECT 1"))
+        db_connected = True
+    except Exception:
+        db_connected = False
 
-    file_count = 0
-
-    if UPLOAD_DIR.exists():
-
-        for p in UPLOAD_DIR.glob("*"):
-
-            if p.is_file():
-
-                upload_bytes += p.stat().st_size
-
-                file_count += 1
-
-
-
+    db_info = get_database_backend_info()
+    storage_info = get_storage_info(UPLOAD_DIR)
     telemetry = _current_inference_telemetry()
 
+    db_label = (
+        "Supabase PostgreSQL (TLS)"
+        if db_info["backend"] == "postgresql"
+        else "SQLite (WAL enabled)"
+    )
+
     return {
-
-        "status": "healthy",
-
+        "status": "healthy" if db_connected else "degraded",
         "api_version": "1.0.0",
-
-        "environment": "Development / Research Prototype",
-
-        "database": "SQLite (WAL enabled)",
-
-        "database_connected": True,
-
-        "storage_uploads_path": str(UPLOAD_DIR),
-
-        "storage_total_files": file_count,
-
-        "storage_used_bytes": upload_bytes,
-
-        "storage_used_mb": round(upload_bytes / (1024 * 1024), 2),
-
+        "environment": os.getenv("APP_ENV", "development"),
+        "database": db_label,
+        "database_connected": db_connected,
+        "database_persistent": db_info["persistent"],
+        "database_tls_enforced": db_info["tls_enforced"],
+        "database_session_pooler": db_info["session_pooler"],
+        **storage_info,
         "supported_roles": ["patient", "clinician", "researcher", "ml_engineer", "admin"],
-
         "medical_safety_guardrails": "Enforced: No unvalidated clinical predictions",
-
         "ai_telemetry": telemetry,
-
     }
 
 
@@ -2898,34 +2980,17 @@ def protected_uploaded_image(
     db: Session = Depends(get_db),
     user: User = Depends(current_user),
 ):
-    from fastapi.responses import FileResponse
     from sqlalchemy import or_
 
-    if (
-        not filename
-        or "/" in filename
-        or "\\" in filename
-        or filename in {".", ".."}
-    ):
-        raise HTTPException(status_code=404, detail="Image not found")
-
-    image_path = (UPLOAD_DIR / filename).resolve()
-
-    if image_path.parent != UPLOAD_DIR.resolve():
-        raise HTTPException(status_code=404, detail="Image not found")
-
-    if image_path.suffix.lower() not in {
-        ".jpg", ".jpeg", ".png", ".webp"
-    }:
-        raise HTTPException(status_code=404, detail="Image not found")
+    clean_filename = sanitize_stored_filename(filename)
 
     query = db.query(Case).filter(
         or_(
-            Case.image_filename == filename,
-            Case.processed_filename == filename,
-            Case.mask_filename == filename,
-            Case.overlay_filename == filename,
-            Case.roi_filename == filename,
+            Case.image_filename == clean_filename,
+            Case.processed_filename == clean_filename,
+            Case.mask_filename == clean_filename,
+            Case.overlay_filename == clean_filename,
+            Case.roi_filename == clean_filename,
         )
     )
 
@@ -2944,24 +3009,18 @@ def protected_uploaded_image(
         if os.getenv("APP_ENV", "development").strip().lower() == "production":
             raise HTTPException(status_code=403, detail="Research image access requires approval")
         # Explicitly forbid researchers from accessing original/raw patient photographs
-        is_raw = db.query(Case).filter(Case.image_filename == filename).first()
+        is_raw = db.query(Case).filter(Case.image_filename == clean_filename).first()
         if is_raw:
             raise HTTPException(status_code=403, detail="Forbidden: Researchers cannot access original raw patient images.")
-        query = query.filter(Case.image_filename != filename)
+        query = query.filter(Case.image_filename != clean_filename)
 
     else:
         raise HTTPException(status_code=403, detail="Access denied")
 
-    if query.first() is None or not image_path.is_file():
+    if query.first() is None:
         raise HTTPException(status_code=404, detail="Image not found")
 
-    return FileResponse(
-        str(image_path),
-        headers={
-            "Cache-Control": "private, no-store",
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
+    return stream_image_response(clean_filename, upload_dir=UPLOAD_DIR)
 
 
 # ---- Case Image Quality & Lesion Localization Details ----
@@ -2981,11 +3040,11 @@ def get_case_image_quality(
 
     if not case.image_quality_details:
         if case.image_filename:
-            orig_path = UPLOAD_DIR / case.image_filename
-            if orig_path.is_file():
+            raw_img_bytes = read_stored_bytes(case.image_filename, UPLOAD_DIR)
+            if raw_img_bytes:
                 from .iqa import assess_image_quality
 
-                details = assess_image_quality(orig_path)
+                details = assess_image_quality(raw_img_bytes)
                 case.image_quality_status = details["overall_quality"]
                 case.image_quality_details = details
                 db.commit()

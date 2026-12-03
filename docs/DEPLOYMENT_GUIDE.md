@@ -55,17 +55,29 @@ Measured in an isolated Python 3.13 single-worker process (`WorkingSet` RSS & `P
 
 ---
 
-## 4. Database, Storage & Production Environment Checklist
+## 4. Persistent Database & Private Storage (Supabase Free + Render)
 
-- **Free Database/Storage Reality:** Render Free Web Services use **ephemeral container storage** (reset on redeploy or sleep/restart).
-  - *Temporary Research Demo Mode:* Default `DATABASE_URL=sqlite:////app/data/dermai.db` and `UPLOAD_DIR=/app/backend/uploads` work per container lifecycle for temporary approved-sample demos (never upload private patient images).
-  - *Persistent Upgrade Path:* Point `DATABASE_URL` to a free managed PostgreSQL instance (`postgresql://...` or `postgres://...`, normalized in `database.py`; `psycopg2-binary==2.9.13` pinned in `backend/requirements.docker.txt`) — `init_db.py` skips SQLite `PRAGMA` statements automatically on non-SQLite dialects — and upgrade `UPLOAD_DIR` to external object storage (S3/R2) if long-term image retention is needed.
+- **Why Supabase Free Is Required:** Render Free Web Services run containers with **ephemeral local disks** that are wiped on every idle spin-down, restart, or redeploy. In `APP_ENV=production`, DermAI now **refuses to start** if `DATABASE_URL` is missing, points to SQLite, disables TLS, or lacks `STORAGE_BACKEND=supabase` with a valid HTTPS `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`.
+- **Supabase PostgreSQL Setup (IPv4 Session Pooler + TLS):**
+  1. Create a free Supabase project (`xlaqaeyefmgbogvwqwrr`, `https://xlaqaeyefmgbogvwqwrr.supabase.co`) and copy the **Session Pooler** connection string (`aws-1-ap-southeast-2.pooler.supabase.com:5432`, which is **IPv4-compatible** for Render Free Tier — avoid direct IPv6 `db.<ref>.supabase.co`).
+  2. Enforce TLS (`?sslmode=require`, or `?sslmode=verify-full` with `DB_SSLROOTCERT=/path/to/prod-ca-2021.crt`, enforced by `backend/app/database.py` with `psycopg2-binary==2.9.13`, `pool_pre_ping=True`, and `pool_recycle=300`).
+  3. Set `DATABASE_URL` directly as a secret environment variable in Render (never commit credentials to Git).
+- **Supabase Private Storage Setup:**
+  1. In Supabase Storage, use the **Private** bucket `dermai-uploads` (`10 MB` per-object cap, allowed MIME types `image/jpeg, image/png, image/webp`, **Public bucket OFF**). Data API (PostgREST) may remain **Disabled**; Storage uses `/storage/v1/` independently.
+  2. Never use public bucket URLs; all uploaded original images, preprocessed 224×224 PNGs, localization masks, overlays, and ROIs are written and streamed server-side via `/storage/v1/object/authenticated/...` behind DermAI's JWT + RBAC `/uploads/{filename}` route (`Cache-Control: private, no-store`). Note: opaque `sb_secret_...` keys authenticate via the `apikey` header without a Bearer JWT header.
+  3. Set `STORAGE_BACKEND=supabase`, `SUPABASE_URL=https://xlaqaeyefmgbogvwqwrr.supabase.co`, `SUPABASE_STORAGE_BUCKET=dermai-uploads`, and secret `SUPABASE_SERVICE_ROLE_KEY` in Render.
+- **Local Development Compatibility:** Leaving `APP_ENV=development` (default) continues to use local SQLite (`sqlite:///./dermai.db`) and local `uploads/` transparently.
 - **Mandatory Render Backend Env Vars (`APP_ENV=production`):**
   - `APP_ENV=production`
+  - `DATABASE_URL=postgresql://postgres.xlaqaeyefmgbogvwqwrr:<password>@aws-1-ap-southeast-2.pooler.supabase.com:5432/postgres?sslmode=require`
+  - `STORAGE_BACKEND=supabase`
+  - `SUPABASE_URL=https://xlaqaeyefmgbogvwqwrr.supabase.co`
+  - `SUPABASE_SERVICE_ROLE_KEY` -> Supabase secret API key (`sb_secret_...`; entered in Render only)
+  - `SUPABASE_STORAGE_BUCKET=dermai-uploads`
   - `SECRET_KEY` -> `>= 64`-character random string with `>= 16` distinct characters (enforced by `security.py`)
-  - `ADMIN_EMAIL` -> initial administrator email (created at startup)
+  - `ADMIN_EMAIL` -> initial administrator email (created idempotently at startup; existing accounts are never overwritten)
   - `ADMIN_PASSWORD` -> `16..72` character strong password (enforced by `init_db.py`)
-  - `CORS_ORIGINS` -> exact Vercel origin (e.g., `https://dermai-app.vercel.app`)
+  - `CORS_ORIGINS` -> exact Vercel origin (e.g., `https://dermai-weld.vercel.app`)
   - `MODEL_CHECKPOINT_URL=https://huggingface.co/arasukumar/dermai-efficientnet-b0/resolve/main/efficientnet_b0_best.pth`
   - `HF_TOKEN` -> fine-grained Hugging Face read token (`dermai-render`; entered directly as a secret env var on Render, never committed)
   - `MODEL_CHECKPOINT_SHA256=9259c28fab8195b6fcbe5b8186d295fc50adf3376f66945fe55d1f48b6eb9afe`
